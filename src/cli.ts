@@ -34,6 +34,7 @@ import { discoverSkills, formatSkills } from "./skills.ts";
 import { extractAttachments, softenMention } from "./attachments.ts";
 import { formatReport, runRecallBench } from "./bench.ts";
 import { startControlServer } from "./api.ts";
+import { OrchestrationStore } from "./orchestrations.ts";
 import { DEFAULT_CONTRACTS_LIMIT, DEFAULT_SOUL_LIMIT, PERSONA_DIR, SOUL_FILE, contractsPath, contractsUsage, ensureStanding, personaUsage, readContracts, readSoul, soulPath, standingUsage, writeContracts, writeSoul } from "./persona.ts";
 import { CalibrationStore, charsPerTokenFrom, DEFAULT_CHARS_PER_TOKEN, MIN_SAMPLES } from "./calibration.ts";
 import { NOISE_TYPES } from "./event-log.ts";
@@ -1103,6 +1104,18 @@ async function cmdServe(args: string[]): Promise<number> {
     return () => clearInterval(timer);
   };
   const stopIndexLoop = await startIndexLoop().catch(() => () => {});
+
+  // 重启后处理孤儿编排：它们不会自己完成，留着 running 会让人以为还在跑。
+  try {
+    const stale = new OrchestrationStore(DB_PATH).unfinished();
+    if (stale.length > 0) {
+      const store2 = new OrchestrationStore(DB_PATH);
+      for (const run of stale) store2.finish(run.id, "failed", { error: "进程重启中断" });
+      dim(`[编排] ${stale.length} 条运行中的记录因重启标记为失败`);
+    }
+  } catch (error) {
+    dim(`[编排] 清理孤儿记录失败：${(error as Error).message}`);
+  }
 
   // One handler for every transport: identity → event → run → reply → maybe distil.
   const interrupts = new InterruptRegistry();
