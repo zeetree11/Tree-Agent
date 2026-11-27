@@ -6,6 +6,7 @@ import { FileLockStore } from "./file-lock.ts";
 import { ProposalStore, describeMcpEntry } from "./proposal.ts";
 import { buildSplitPrompt, parseSubtasks, runWithLimit, type ChildSpec } from "./subagent.ts";
 import { buildSeedPrompt, orchestrate, parseSeeds } from "./orchestrate-run.ts";
+import { OrchestrationStore } from "./orchestrations.ts";
 
 /**
  * Local control API.
@@ -90,6 +91,8 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
   // A boolean here was a bug with teeth: if a child task hangs (or the caller gives up and retries),
   // the flag never clears and every later call answers "already running" forever. A lease with a
   // hard expiry turns that permanent deadlock into a bounded wait.
+  // 异步编排的记录表：派发即返回，完成后按 chatId 汇报；进程重启也能续报。
+  const orchestrationRecords = new OrchestrationStore(process.env.PI_RT_DB ?? "/data/runtime.db");
   const MAX_RUN_MS = Number(process.env.PI_RT_ORCHESTRATE_MAX_MS ?? process.env.PI_RT_FANOUT_MAX_MS ?? 900_000);
   let runningSince: number | null = null;
   const isRunning = () => runningSince !== null && Date.now() - runningSince < MAX_RUN_MS;
@@ -409,6 +412,56 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
           runningSince = Date.now();
           const thread = deps.defaultThread ?? "default";
           const count = Math.min(Math.max(Number(body.count ?? 3), 2), 5);
+
+          // 派发即返回：模型不必等在 tool_result 上几分钟，用户也能继续说话。
+          // PI_RT_ORCHESTRATE_ASYNC=0 回到同步实现（回滚开关）。
+          if (process.env.PI_RT_ORCHESTRATE_ASYNC !== "0") {
+            const runId = `orch_${Date.now().toString(36)}`;
+            const thread = deps.defaultThread ?? "default";
+            orchestrationRecords.create({ id: runId, thread, channel: "api", chatId: thread, goal });
+            deps.recordEvent?.("orchestration_start", { runId, goal: goal.slice(0, 120), count });
+            void (async () => {
+              try {
+                const seedsOut = await deps.runChild({ prompt: buildSeedPrompt(goal, count), thread, index: 0 });
+                const seeds = parseSeeds(seedsOut, count);
+                if (seeds.length === 0) {
+                  orchestrationRecords.finish(runId, "failed", { error: "拆分失败：模型没有返回可用的初始任务列表" });
+                  await deps.sendText?.(`编排 ${runId} 拆分失败：模型没有返回可用的任务列表。`);
+                  return;
+                }
+                const run = await orchestrate(
+                  seeds,
+                  {
+                    log: (message) => log(message),
+                    record: (type, payload) => {
+                      log(`${type} ${JSON.stringify(payload).slice(0, 200)}`);
+                      deps.recordEvent?.(type, payload);
+                    },
+                    runChild: async ({ prompt, thread: childThread }) =>
+                      deps.runChild({ prompt, thread: childThread, index: 1 }),
+                  },
+                  { parentThread: thread, maxSteps: 8, maxTasks: count, concurrency: 2 },
+                );
+                const digest = [
+                  `目标：${goal}`,
+                  "",
+                  `### 编排结果（${run.summary.done}/${run.summary.total} 完成，${run.summary.steps} 步，停止原因：${run.summary.stop}）`,
+                  ...run.results.map((item) => `\n#### ${item.title}\n${item.output.slice(0, 1_200)}`),
+                ].join("\n");
+                orchestrationRecords.finish(runId, "done", { summary: digest });
+                deps.recordEvent?.("orchestration_done", { runId, done: run.summary.done, total: run.summary.total });
+                await deps.sendText?.(digest);
+              } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                orchestrationRecords.finish(runId, "failed", { error: message });
+                deps.recordEvent?.("orchestration_failed", { runId, error: message.slice(0, 200) });
+                await deps.sendText?.(`编排 ${runId} 失败：${message.slice(0, 200)}`);
+              }
+            })();
+            log(`orchestrate dispatched ${runId} count=${count}`);
+            json(response, 202, { status: "dispatched", runId, count, hint: "跑完会主动汇报，不必等" });
+            return;
+          }
           try {
             const seedsOut = await deps.runChild({ prompt: buildSeedPrompt(goal, count), thread, index: 0 });
             const seeds = parseSeeds(seedsOut, count);
