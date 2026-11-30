@@ -1126,6 +1126,8 @@ async function cmdServe(args: string[]): Promise<number> {
   const interrupts = new InterruptRegistry();
 
   let draining = false;
+  // 每个线程对外的发送函数：handler 里才知道 chatId，排水时只能靠这张表。
+  const channelSenders = new Map<string, (text: string) => Promise<void>>();
 
   const handler = async (
     message: Incoming,
@@ -1194,6 +1196,7 @@ async function cmdServe(args: string[]): Promise<number> {
     const result = ingest(deps, message);
     // Bind the proactive sender before the task runs: a `send` tool call must reach the
     // conversation that is being answered, and the per-task quota restarts here.
+    channelSenders.set(result.thread, (text) => send(message.chatId, text));
     control.setSession(
       result.thread,
       (text) => send(message.chatId, text),
@@ -1338,15 +1341,22 @@ async function cmdServe(args: string[]): Promise<number> {
         const next = store.claimNext(busy);
         if (!next) break;
         busy.add(next.thread);
+        const replySender = channelSenders.get(next.thread);
+        if (!replySender) {
+          // 没有通道可回：这类任务（多半是重启前的旧会话）不该无限占用队列。
+          store.failTask(next.id, "无可用通道（会话已过期）");
+          busy.delete(next.thread);
+          continue;
+        }
         try {
           console.log(`drain: 执行积压任务 ${next.id}`);
           const reply = await runTask(store, cfg, next, { onStatus: dim }, memory);
           store.finishTask(next.id, reply);
-          await send(next.thread, reply);
+          await replySender(reply);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           store.failTask(next.id, reason);
-          await send(next.thread, `执行失败：${reason.slice(0, 300)}`).catch(() => {});
+          await replySender(`执行失败：${reason.slice(0, 300)}`).catch(() => {});
         } finally {
           busy.delete(next.thread);
         }
