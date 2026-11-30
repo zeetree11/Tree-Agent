@@ -1330,7 +1330,7 @@ async function cmdServe(args: string[]): Promise<number> {
    * died, but nothing ever claimed them — `claimNext()` had zero callers, so every deploy left a
    * batch of messages that were accepted and never answered.
    */
-  const drainQueue = async (): Promise<void> => {
+  async function drainQueue(): Promise<void> {
     if (draining) return;
     draining = true;
     try {
@@ -1354,7 +1354,7 @@ async function cmdServe(args: string[]): Promise<number> {
     } finally {
       draining = false;
     }
-  };
+  }
 
   // Background maintenance: the batch trigger above only fires at N turns, so a two-message
   // conversation would never be extracted. This tick closes that gap.
