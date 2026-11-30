@@ -285,20 +285,35 @@ export function toReadableText(html) {
     .trim();
 }
 
+const MAX_REDIRECTS = 5;
+
 export async function runFetch(rawUrl, options = {}) {
-  const url = await assertPublicUrl(rawUrl);
+  let currentUrl = await assertPublicUrl(rawUrl);
+  const fetchImpl = options.fetch ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? TIMEOUT_MS);
 
   try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      redirect: "follow",
-      headers: {
-        "user-agent": "pi-runtime-mcp-fetch/1.0 (+personal assistant)",
-        accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
-      },
-    });
+    let response;
+    // 禁止自动跟随重定向：每一跳 Location 都必须重新过 SSRF 校验，防止公网 302 跳到 127.0.0.1 或云元数据。
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      response = await fetchImpl(currentUrl, {
+        signal: controller.signal,
+        redirect: "manual",
+        headers: {
+          "user-agent": "pi-runtime-mcp-fetch/1.0 (+personal assistant)",
+          accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+        },
+      });
+      const location = response.headers?.get?.("location");
+      if (response.status >= 300 && response.status < 400 && location) {
+        if (hop === MAX_REDIRECTS) throw new Error(`重定向次数过多（上限 ${MAX_REDIRECTS} 次）`);
+        const nextHref = new URL(location, currentUrl).href;
+        currentUrl = await assertPublicUrl(nextHref);
+        continue;
+      }
+      break;
+    }
     const raw = await response.text();
     const text = toReadableText(raw);
     const limit = options.maxChars ?? MAX_CHARS;
@@ -307,7 +322,7 @@ export async function runFetch(rawUrl, options = {}) {
       : text;
 
     return [
-      `# ${url.href}`,
+      `# ${currentUrl.href}`,
       `状态：${response.status} ${response.statusText}`,
       "",
       body || "(页面没有可读文本)",

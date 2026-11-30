@@ -15,13 +15,17 @@
  * 3. Same embedding model only. Vectors from different providers are incomparable; rows whose
  *    `embedding_model` differs from the query's are skipped instead of mis-scored.
  */
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { blobToVector, cosine, embedText } from "./lib/embed.mjs";
 import { loadMem0, loadQdrant, pickEngine } from "./lib/recall-engine.mjs";
 import { openState } from "./lib/qdrant-index.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const DB_PATH = process.env.PI_RT_DB ?? "/data/runtime.db";
+const LOCAL_DB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "data", "runtime.db");
+const DB_PATH = process.env.PI_RT_DB ?? (existsSync("/data") ? "/data/runtime.db" : LOCAL_DB);
 
 const INDEX_TOOL = {
   name: "memory_sync_index",

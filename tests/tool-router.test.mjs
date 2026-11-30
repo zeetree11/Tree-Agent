@@ -32,6 +32,9 @@ const CASES = [
   { text: "分头调研三个方向，再汇总", expect: "mcp__spawn__orchestrate" },
   { text: "抓一下这个链接 https://example.com", expect: "mcp__fetch__fetch" },
   { text: "把结果发我一张图", expect: "mcp__spawn__send" },
+  { text: "在知识库里查一下部署手册", expect: "mcp__knowledge__knowledge_search" },
+  { text: "知识库里有哪些文档", expect: "mcp__knowledge__knowledge_list" },
+  { text: "把这份规范导入知识库", expect: "mcp__knowledge__knowledge_add" },
 ];
 
 for (const item of CASES) {
@@ -54,6 +57,8 @@ for (const item of CASES) {
   check("默认不暴露改自己", !quiet.tools.includes("mcp__spawn__propose_self_edit"), JSON.stringify(quiet.tools));
   const asked = routeTools("你能不能改自己的人格，加个工具");
   check("明确要求时才暴露改自己", asked.tools.includes("mcp__spawn__propose_self_edit"), JSON.stringify(asked.tools));
+  const mentionMemChange = routeTools("帮我查一下代码里 memory_change 的实现");
+  check("提到工具名但无修改意图时不暴露 memory_change", !mentionMemChange.tools.includes("mcp__memory__memory_change"), JSON.stringify(mentionMemChange.tools));
 }
 
 // 兜底：绝不返回空集（空工具列表会让任务退化成聊天）

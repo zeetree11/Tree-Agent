@@ -35,6 +35,9 @@ export const TOOL_REGISTRY: ToolMeta[] = [
   { name: "mcp__fetch__search", tags: ["搜索", "查一下", "搜一下", "最新", "新闻", "资料", "调研"], always: true },
   { name: "mcp__memory__memory_search", tags: ["上次", "之前", "记得", "记忆", "以前", "说过"], always: true },
   { name: "mcp__memory__memory_change", tags: ["记住", "忘掉", "撤销记忆", "改记忆", "新增记忆"], risk: "medium" },
+  { name: "mcp__knowledge__knowledge_search", tags: ["知识库", "文档", "手册", "规范", "资料", "查文档"] },
+  { name: "mcp__knowledge__knowledge_list", tags: ["知识库", "文档列表", "导入过", "有哪些文档"] },
+  { name: "mcp__knowledge__knowledge_add", tags: ["导入知识库", "存进知识库", "加进知识库", "收录文档"] },
   { name: "mcp__spawn__orchestrate", tags: ["多个", "并行", "同时", "多路", "subagent", "子 agent", "子agent", "拆", "分头", "编排", "子任务", "调研"] },
   { name: "mcp__spawn__note_write", tags: ["便签", "记录结论", "子任务", "共享"] },
   { name: "mcp__spawn__note_read", tags: ["便签", "之前结论", "子任务"] },
@@ -48,7 +51,7 @@ export const TOOL_REGISTRY: ToolMeta[] = [
 /** High-risk tools need an explicit signal in the message; otherwise they stay hidden. */
 const RISK_HINTS: Record<string, string[]> = {
   "mcp__spawn__propose_self_edit": ["改你", "改自己", "人格", "加个工具", "加工具", "mcp", "能力"],
-  "mcp__spawn__memory_change": ["记住", "忘掉", "撤销", "改成", "新增记忆", "删掉这条"],
+  "mcp__memory__memory_change": ["记住", "忘掉", "撤销", "改记忆", "新增记忆", "删掉这条", "撤销记忆"],
 };
 
 export type RouteResult = {

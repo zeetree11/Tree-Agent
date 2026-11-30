@@ -120,6 +120,10 @@ export class FileLockStore {
     const result = this.db.prepare("DELETE FROM file_locks WHERE expires_at <= ?").run(now.toISOString());
     return Number(result.changes);
   }
+
+  close(): void {
+    this.db.close();
+  }
 }
 
 /**

@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
-import { toReadableText, parseDuckDuckGo, parseBing, runSearch } from "../mcp/fetch-server.mjs";
+import { toReadableText, parseDuckDuckGo, parseBing, runFetch, runSearch } from "../mcp/fetch-server.mjs";
 
 let pass = 0;
 let fail = 0;
@@ -133,6 +133,56 @@ async function tryFetch(url) {
 for (const url of ["http://localhost/x", "http://169.254.169.254/latest/meta-data", "http://10.1.2.3/x", "http://192.168.1.1/"]) {
   const result = await tryFetch(url);
   check(`blocked ${url}`, result.startsWith("BLOCKED"), result);
+}
+
+// 4b) SSRF redirect guard: 302 to loopback/metadata must be blocked, and >5 redirects must fail
+{
+  const prev = process.env.MCP_FETCH_ALLOW_LOCAL;
+  process.env.MCP_FETCH_ALLOW_LOCAL = "0";
+  try {
+    let blockedRedirect = false;
+    try {
+      await runFetch("https://93.184.216.34/start", {
+        fetch: async () => new Response("", { status: 302, headers: { location: "http://127.0.0.1:8899/proposal" } }),
+      });
+    } catch (error) {
+      blockedRedirect = /拒绝/.test(error.message);
+    }
+    check("302 redirect to loopback blocked", blockedRedirect);
+
+    let blockedMeta = false;
+    try {
+      await runFetch("https://93.184.216.34/start", {
+        fetch: async () => new Response("", { status: 301, headers: { location: "http://169.254.169.254/latest/meta-data" } }),
+      });
+    } catch (error) {
+      blockedMeta = /拒绝/.test(error.message);
+    }
+    check("301 redirect to cloud metadata blocked", blockedMeta);
+
+    let blockedLoop = false;
+    try {
+      await runFetch("https://93.184.216.34/loop", {
+        fetch: async (u) => new Response("", { status: 302, headers: { location: `${u.href}?n=1` } }),
+      });
+    } catch (error) {
+      blockedLoop = /重定向次数过多/.test(error.message);
+    }
+    check("excessive redirects blocked", blockedLoop);
+
+    let hops = 0;
+    const followed = await runFetch("https://93.184.216.34/a", {
+      fetch: async (u) => {
+        hops += 1;
+        if (hops === 1) return new Response("", { status: 302, headers: { location: "/b" } });
+        return new Response("<html><body><p>重定向目标内容</p></body></html>", { status: 200 });
+      },
+    });
+    check("public redirect followed safely", hops === 2 && followed.includes("重定向目标内容") && followed.includes("/b"), followed);
+  } finally {
+    if (prev === undefined) delete process.env.MCP_FETCH_ALLOW_LOCAL;
+    else process.env.MCP_FETCH_ALLOW_LOCAL = prev;
+  }
 }
 
 // 5) DuckDuckGo result parsing (fixture, no network)

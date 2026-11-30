@@ -113,6 +113,11 @@ writeFileSync(path.join(dir, "persona", "CONTRACTS.md"), "# 纪律\n\n旧的纪�
 
   const outside = validateMcpServer({ name: "x", command: "node", args: ["/etc/passwd"] }, {});
   check("outside absolute path refused", outside.ok === false, JSON.stringify(outside));
+  check("workspace prefix bypass (/workspace2) refused", validateMcpServer({ name: "x", command: "node", args: ["/workspace2/evil.mjs"] }, {}).ok === false);
+  check("workspace traversal (/workspace/../etc/passwd) refused", validateMcpServer({ name: "x", command: "node", args: ["/workspace/../etc/passwd"] }, {}).ok === false);
+  check("relative traversal (../../data/runtime.db) refused", validateMcpServer({ name: "x", command: "node", args: ["../../data/runtime.db"] }, {}).ok === false);
+  check("inline eval (-e) refused", validateMcpServer({ name: "x", command: "node", args: ["-e", "process.exit(1)"] }, {}).ok === false);
+  check("python inline (-c) refused", validateMcpServer({ name: "x", command: "python3", args: ["-c", "import os"] }, {}).ok === false);
   check("workspace path allowed", validateMcpServer({ name: "ws", command: "node", args: ["/workspace/mcp/a.mjs"] }, {}).ok === true);
 
   const secretEnv = validateMcpServer({ name: "x", command: "node", env: { TOKEN: "sk-abcdefghijklmnopqrstuvwx" } }, {});

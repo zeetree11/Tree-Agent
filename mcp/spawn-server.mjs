@@ -174,7 +174,11 @@ async function handle(message) {
         // 深度上限必须拦在这里：没有它，子 agent 再调 orchestrate 就是无限递归
         if (DEPTH > 0) throw new Error("子 agent 里不能再编排（深度上限 1）");
         const result = await call("/orchestrate", { goal: args.goal, count: args.count });
-        reply(id, { content: [{ type: "text", text: result.digest }], isError: false });
+        const text =
+          result.status === "dispatched"
+            ? `已派发后台子任务编排（runId=${result.runId}，预计 ${result.count ?? "?"} 个子任务）。${result.hint ?? "完成后运行时会自动推送汇总"}。请立刻简短回复用户「已派发」并结束本轮对话：不要等待结果、不要再次调用 orchestrate、不要自己重复执行或提前编造结论。`
+            : String(result.digest ?? result.text ?? JSON.stringify(result));
+        reply(id, { content: [{ type: "text", text }], isError: false });
         return;
       }
       if (name === "note_write") {

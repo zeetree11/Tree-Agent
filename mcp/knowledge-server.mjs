@@ -9,10 +9,14 @@
  * tables are not reachable from here — a document must never be able to masquerade as something
  * the user said.
  */
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { blobToVector, cosine, embedText } from "./lib/embed.mjs";
 
-const DB_PATH = process.env.PI_RT_DB ?? "/data/runtime.db";
+const LOCAL_DB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "data", "runtime.db");
+const DB_PATH = process.env.PI_RT_DB ?? (existsSync("/data") ? "/data/runtime.db" : LOCAL_DB);
 const PROTOCOL_VERSION = "2024-11-05";
 const CHUNK_CHARS = 600;
 const CHUNK_OVERLAP = 80;

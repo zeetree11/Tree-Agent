@@ -131,7 +131,10 @@ export class FeishuChannel {
           return;
         }
         const displayName = await this.displayName(base.externalId);
-        await onMessage({ ...base, displayName });
+        // 立刻 ack 飞书长连接事件，避免慢任务超过 3s 触发重投或阻塞后续消息（如「停」与追问）。
+        void onMessage({ ...base, displayName }).catch((error) =>
+          console.error(`feishu handler: ${error instanceof Error ? error.message : String(error)}`),
+        );
       },
     });
 

@@ -13,7 +13,7 @@ import { Orchestrator, route, type Task } from "./orchestrator.ts";
  */
 export type OrchestrateDeps = {
   /** Run one child and return its text. Reject to trigger the scheduler's retry path. */
-  runChild: (input: { prompt: string; thread: string; task: Task }) => Promise<string>;
+  runChild: (input: { prompt: string; thread: string; task: Task; signal?: AbortSignal }) => Promise<string>;
   log?: (message: string) => void;
   /** Records one event per scheduler decision, so a run can be replayed from the event log. */
   record?: (type: string, payload: Record<string, unknown>) => void;
@@ -33,6 +33,7 @@ export type OrchestrateOptions = {
   concurrency?: number;
   deadlineMs?: number;
   maxAttempts?: number;
+  signal?: AbortSignal;
 };
 
 /** Run the loop to completion. Every wave is recorded; the loop always terminates by a bound. */
@@ -66,12 +67,13 @@ export async function orchestrate(
     bounds: { maxSteps: options.maxSteps ?? 24, maxTasks: options.maxTasks ?? 12 },
   });
 
-  while (!orchestrator.finished()) {
+  while (!orchestrator.finished() && !options.signal?.aborted) {
     const wave = await orchestrator.wave(async (task) => {
+      if (options.signal?.aborted) throw new Error("aborted");
       const thread = `${options.parentThread}#o${task.id}`;
       log(`→ ${task.id}（${task.role}，第 ${task.attempts + 1} 次）`);
       record("orchestrate_dispatch", { id: task.id, role: task.role, thread, attempt: task.attempts + 1 });
-      const output = await deps.runChild({ prompt: task.prompt, thread, task });
+      const output = await deps.runChild({ prompt: task.prompt, thread, task, signal: options.signal });
       return { output };
     });
 

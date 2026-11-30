@@ -166,6 +166,10 @@ export class KnowledgeStore {
     ).map((row) => row.m);
     return { documents, chunks, models };
   }
+
+  close(): void {
+    this.db.close();
+  }
 }
 
 /** Render hits as the block a model reads: source + position first, so quotes stay checkable. */

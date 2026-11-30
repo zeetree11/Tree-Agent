@@ -14,13 +14,18 @@ CONF_DIR=$DATA/.pi/agent
 
 echo "== 1) 放置 MCP server =="
 mkdir -p "$MCP_DIR" "$CONF_DIR"
-cp /opt/pi-runtime/mcp/fetch-server.mjs "$MCP_DIR/fetch-server.mjs"
+cp /opt/pi-runtime/mcp/fetch-server.mjs \
+   /opt/pi-runtime/mcp/memory-server.mjs \
+   /opt/pi-runtime/mcp/knowledge-server.mjs \
+   /opt/pi-runtime/mcp/spawn-server.mjs \
+   "$MCP_DIR/"
+cp -r /opt/pi-runtime/mcp/lib "$MCP_DIR/"
 chown -R 10001:10001 "$MCP_DIR" "$CONF_DIR"
-ls -l "$MCP_DIR/fetch-server.mjs"
+ls -l "$MCP_DIR"
 
 echo "== 2) 写 MCP 配置 =="
-# exposure=direct：默认是 codemode（只能从脚本里调，模型看不到）。single small tool 直接声明
-# 更合算——150 token 换模型能直接调，比让模型先写脚本再调便宜。
+# exposure=direct：默认是 codemode（只能从脚本里调，模型看不到）。
+# timeout=900：默认 60 秒会把分钟级的编排/子 agent 判成超时（注意 JSON 内不可写注释）。
 cat > "$CONF_DIR/mcp.json" <<'JSON'
 {
   "mcpServers": {
@@ -29,7 +34,27 @@ cat > "$CONF_DIR/mcp.json" <<'JSON'
       "args": ["/workspace/mcp/fetch-server.mjs"],
       "exposure": "direct",
       "description": "读取公网网页并返回纯文本（自动去标签、限长）",
-      // 默认 60 秒。子 agent / 编排任务是分钟级的，60 秒会把正常任务判成超时。
+      "timeout": 900
+    },
+    "memory": {
+      "command": "node",
+      "args": ["/workspace/mcp/memory-server.mjs"],
+      "exposure": "direct",
+      "description": "长期记忆语义检索与显式增删改查",
+      "timeout": 120
+    },
+    "knowledge": {
+      "command": "node",
+      "args": ["/workspace/mcp/knowledge-server.mjs"],
+      "exposure": "direct",
+      "description": "文档知识库检索与导入",
+      "timeout": 120
+    },
+    "spawn": {
+      "command": "node",
+      "args": ["/workspace/mcp/spawn-server.mjs"],
+      "exposure": "direct",
+      "description": "异步编排子 agent、共享便签、路径锁、主动发送与自改申请",
       "timeout": 900
     }
   }

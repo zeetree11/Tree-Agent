@@ -43,6 +43,8 @@ export type RunHooks = {
   recordUserEvent?: boolean;
   /** When aborted, the attempt stops and a partial transcript is kept if one exists. */
   signal?: AbortSignal;
+  /** Sub-agent depth (>0 hides `orchestrate` and sets PI_RT_FANOUT_DEPTH in the child env). */
+  fanoutDepth?: number;
 };
 
 /** The user stopped the turn. Not retryable — a retry would ignore the stop. */
@@ -123,12 +125,6 @@ function previewValue(value: unknown, max = 500): string | undefined {
  * user message is recorded once (not once per attempt) so the conversation history and the
  * memory evidence do not multiply.
  */
-let outboundLog: OutboundLog | null = null;
-function getOutboundLog(): OutboundLog {
-  if (!outboundLog) outboundLog = new OutboundLog(process.env.PI_RT_DB ?? "/data/runtime.db");
-  return outboundLog;
-}
-
 export async function runTask(
   store: Store,
   cfg: RuntimeConfig,
@@ -143,6 +139,7 @@ export async function runTask(
   gate?: Gate,
 ): Promise<string> {
   const release = await (gate ?? gateFor(cfg)).acquire();
+  store.markRunning(task.id);
   try {
     const today = store.usageToday();
     if (cfg.limits.dailyTokens > 0 && today.total >= cfg.limits.dailyTokens) {
@@ -165,8 +162,13 @@ export async function runTask(
       : { text: "", ids: [] };
     // 让模型知道自己最近发过什么：否则被问"你发了吗"时它只能猜，然后断言"我没发"。
     try {
-      const recent = formatRecentOutbound(getOutboundLog().recent(3, 180));
-      if (recent) injected.text = [injected.text, recent].filter(Boolean).join("\n\n");
+      const outbound = new OutboundLog(process.env.PI_RT_DB ?? path.join(cfg.dataDir, "runtime.db"));
+      try {
+        const recent = formatRecentOutbound(outbound.recent(3, 180));
+        if (recent) injected.text = [injected.text, recent].filter(Boolean).join("\n\n");
+      } finally {
+        outbound.close();
+      }
     } catch { /* 记录不可用时不影响主流程 */ }
     // Preference precedence and collision resolution are injected as their own small block: the
     // whole point is that they must arrive *before* the model decides, with the winner named, so
@@ -232,6 +234,11 @@ async function runAttempt(
     process.env.PI_RT_TOOL_ROUTING === "0"
       ? null
       : routeTools(task.prompt, { maxTools: Number(process.env.PI_RT_TOOL_MAX ?? 8) });
+  // 子 agent 绝不能再拿到 orchestrate，否则拆分器或子任务可能递归编排撞 409。
+  const routedTools =
+    routed && (hooks.fanoutDepth ?? 0) > 0
+      ? routed.tools.filter((name) => name !== "mcp__spawn__orchestrate")
+      : routed?.tools;
 
   // pi 自带 codemode：让模型写一段脚本批量调工具，只把结果带回对话。
   // 默认关闭；PI_RT_CODEMODE=1 时叠加到候选集上（沙箱里能调的仍然是这批工具）。
@@ -241,12 +248,15 @@ async function runAttempt(
     return tools.includes("codemode") ? tools : [...tools, "codemode"];
   };
 
+  const childEnv = piEnv(cfg);
+  if ((hooks.fanoutDepth ?? 0) > 0) childEnv.PI_RT_FANOUT_DEPTH = String(hooks.fanoutDepth);
+
   const rpc = new PiRpc({
     cliPath: PI_CLI,
     cwd: task.cwd,
     args: piArgs(cfg),
-    tools: withCodemode(routed?.tools),
-    env: piEnv(cfg),
+    tools: withCodemode(routedTools),
+    env: childEnv,
     commandTimeoutMs: 120_000,
   });
 

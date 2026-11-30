@@ -220,17 +220,24 @@ export class Store {
     return id;
   }
 
-  claimNext(exclude: Set<string> = new Set()): TaskRow | null {
+  claimNext(excludeIds: Set<string> = new Set(), excludeThreads: Set<string> = new Set()): TaskRow | null {
     const rows = this.db
-      .prepare("SELECT * FROM tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 20")
+      .prepare("SELECT * FROM tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 50")
       .all() as TaskRow[];
-    const row = rows.find((r) => !exclude.has(r.id));
+    const row = rows.find((r) => !excludeIds.has(r.id) && !excludeThreads.has(r.thread));
     if (!row) return null;
     const res = this.db
       .prepare("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'")
       .run(now(), row.id);
     if (Number(res.changes) !== 1) return null;
     return { ...row, status: "running" };
+  }
+
+  /** Mark a directly-dispatched task as running so queue drainers do not claim it a second time. */
+  markRunning(id: string): void {
+    this.db
+      .prepare("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'")
+      .run(now(), id);
   }
 
   finishTask(id: string, result: string): void {

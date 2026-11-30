@@ -98,19 +98,19 @@ node src/cli.ts serve --channel web
 
 | 层 | 能力 | 关键实现 |
 |---|---|---|
-| 接入 | 飞书长连接 / QQ OneBot / CLI / Web / Telegram | 幂等 `claimMessage`，群内 @ 或唤醒词才应答；Web 用 SSE |
-| 记忆 | 证据绑定的结构化事实、四态裁决、置信度门限 | `memory.ts` + `confidence.ts`；`tentative` 永不注入 |
-| 记忆检索 | bge-m3 向量 + 余弦；阈值随模型切换；基准 20 条 × 30 查询 | `memory-server.mjs`、`bench/recall.json` |
-| 文档知识 | 切分 → 向量 → `knowledge_search` / `knowledge_add` | `knowledge.ts`，与记忆严格分离 |
-| 上下文 | 分段预算、稳定性、淘汰顺序、跨段去重、冲突提示、token 校准 | `compose.ts` |
+| 接入 | 飞书长连接 / QQ OneBot / CLI / Web / Telegram | 幂等 `claimMessage` + 内容窗去重，群内 @ 或唤醒词才应答；Web 用 SSE；宿主进度播报 + 排队接力 |
+| 记忆 | 证据绑定的结构化事实、四态裁决、置信度门限、显式 CRUD | `memory.ts` + `confidence.ts` + `memory_change`；`tentative` 永不注入 |
+| 记忆检索 | SQLite 余弦 / Qdrant（水位增量索引 + 向量回填）/ Mem0 三引擎切换 | `memory-server.mjs`、`qdrant-engine.mjs`、`bench/recall.json` |
+| 文档知识 | 切分 → 向量 → `knowledge_search` / `knowledge_list` / `knowledge_add` | `knowledge.ts` + `knowledge-server.mjs`，与记忆严格分离 |
+| 上下文 | 分段预算、稳定性、淘汰顺序、跨段去重、冲突提示、token 校准、最近出站回注 | `compose.ts` + `outbound.ts` |
 | 人格 | `SOUL.md`（怎么说）+ `CONTRACTS.md`（怎么干），独立字符预算 | `persona.ts` |
-| 工具 | `fetch` / `search` / `memory_search` / `knowledge_*` / `orchestrate` / `note_*` / `lock_*` / `send` / `propose_self_edit` | 四个手写 MCP server |
-| 多智能体 | 模型调用 `orchestrate`，编排器按依赖派发、可追加任务；子任务独立线程、共享便签、失败重试 | `orchestrator.ts` + `api.ts` |
-| 治理 | 死循环状态指纹、HITL 审批、并发文件锁、凭据守卫、SSRF 防护 | `loop-guard.ts` / `approval.ts` / `file-lock.ts` |
-| 自我修改 | 改人格与 MCP 配置需人工批准，可回滚，代码永不可改 | `proposal.ts` |
+| 工具与路由 | 按任务动态路由 `--tools` + 可选 `codemode`；五个手写 MCP Server | `tool-router.ts`、`mcp/*-server.mjs` |
+| 多智能体 | 异步 `orchestrate` 派发即返回（`202`），子任务隔离线程、共享便签、支持「停」中断、完成主动汇报并入历史 | `orchestrator.ts` + `orchestrate-run.ts` + `api.ts` |
+| 治理 | 死循环状态指纹、HITL 审批、并发文件锁、凭据守卫、逐跳 SSRF 重定向防护、出站幂等 | `loop-guard.ts` / `turn.ts` / `file-lock.ts` / `fetch-server.mjs` |
+| 自我修改 | 改人格与 MCP 配置需人工批准，可回滚，代码永不可改，防路径穿越与内联执行 | `proposal.ts` |
 | 可观测 | span 树、工具审计、事件日志、`doctor`、`context_plan` | `trace.ts` / `tools-report.ts` |
 
-**当前规模**：38 个源文件 · 38 个测试文件 · 737 项测试 · 4 个长连服务。
+**当前规模**：65 个源文件（`src/`）· 5 个手写 MCP Server（`mcp/`）· 67 个测试文件 · 1250+ 项测试。
 ## 常用命令
 
 | 命令 | 作用 |
@@ -639,17 +639,18 @@ pi 自带 MCP 客户端（`pi mcp add`，配置在 `data/pi/mcp.json`）。我�
 `readonly` 排除 `mcp__*` 是刻意的：MCP server 自己声明能力，我们无法检查它会不会写。一个"只读"模式如果留着 MCP 开口，就不是只读 —— 任何人 `pi mcp add` 一个 filesystem server 就能把写权限重新打开。
 ## MCP 工具集
 
-四个手写 server（无 SDK 依赖），全部以 `direct` 暴露给模型：
+五个手写 server（无 SDK 依赖），配合 `tool-router.ts` 按请求动态裁剪候选工具（`--tools`）：
 
 | server | 工具 | 说明 |
 |---|---|---|
-| `fetch-server` | `fetch` `search` | HttpOnly + SSRF 防御；搜索优先 Bing（DDG 在境内不可达） |
-| `memory-server` | `memory_search` | 只读打开数据库，只返回 `active`，强制同 embedding 空间 |
+| `fetch-server` | `fetch` `search` | 逐跳 SSRF 防御（手动处理 30x 重定向，最多 5 跳）；搜索优先 Bing（DDG 在境内不可达） |
+| `memory-server` | `memory_search` `memory_change` | 检索支持 SQLite / Qdrant / Mem0 切换，只返回 `active`；显式 CRUD 经宿主单写者落库 |
 | `knowledge-server` | `knowledge_search` `knowledge_list` `knowledge_add` | 文档切分 600 字符 / 80 重叠，同名覆盖 |
-| `spawn-server` | `orchestrate` `note_write` `note_read` `lock_file` `unlock_file` `list_locks` `send` `propose_self_edit` | 编排子 agent、共享便签、路径锁、主动播报、自改申请 |
+| `spawn-server` | `orchestrate` `note_write` `note_read` `lock_file` `unlock_file` `list_locks` `send` `propose_self_edit` | 异步编排子 agent（`202` 派发即返回，完成后主动汇报）、共享便签、路径锁、主动播报、自改申请 |
+| `task-exec-server` | `task_bash` `task_read` `task_write` | Terminal-bench 风格容器隔离执行桥接（经 `docker exec` 转发到独立任务容器） |
 
-运行时还暴露一个本地控制 API（`127.0.0.1:8899`）：`/orchestrate` `/notes` `/lock` `/send` `/proposal` `/health`。
-**调度权只在运行时一处**——MCP server 是薄客户端，否则会出现两个进程抢同一个队列。
+运行时还暴露一个本地控制 API（`127.0.0.1:8899`）：`/orchestrate` `/memory` `/notes` `/lock` `/send` `/proposal` `/health`。
+**调度权与写权只在运行时一处**——MCP server 是薄客户端，否则会出现两个进程抢同一个队列或写冲突。
 
 ## 自我修改：改能力面，不改代码
 
@@ -923,18 +924,20 @@ recency      事实 90 天、事件 365 天、偏好约 2 年（半衰期）
 - 群聊治理：真 @ 才算叫它、指定群免 @、关键词唤醒；跳过时打印原始 at 段用于诊断
 - 服务化：`serve` 后台维护循环（闲置提炼 + 过期清理 + 每日备份）
 - 部署：一台 Debian 13 云服务器，飞书长连接 + QQ 通道（snowluma 容器内的 QQ + 协议端）
-- 工程：CI 跑 737 项测试 + 密钥扫描 + 脚本语法检查、MIT LICENSE、无桌面 QQ 部署的可复现文档
+- 工程：CI 跑 1250+ 项测试 + 密钥扫描 + 脚本语法检查、MIT LICENSE、无桌面 QQ 部署的可复现文档
 - 置信度：`confidence.ts` 接进 `apply()`，`tentative` 永不注入，手写记忆跳过评分
 - 死循环：状态指纹（工具 + 参数稳定哈希），连续 3 次告警 / 6 次中止
-- HITL：`<!--ask:-->` 挂起 → 同意/拒绝/超时 → 重跑原请求
-- 多智能体：模型调用 `orchestrate`、编排器按依赖派发并可追加任务、子任务独立线程、共享便签、失败重试一次
+- HITL：`<!--ask:-->` 挂起 → 同意/拒绝/超时 → 重跑原请求（IM 与 Web 共享 `turn.ts` 治理管线）
+- 多智能体：异步 `orchestrate`（`202` 派发即返回，释放会话，支持「停」中断，完成后汇报并入对话历史）、子任务独立线程与深度守卫、共享便签、失败重试
+- 工具路由：`tool-router.ts` 按任务词法 + 风险门控动态绑定 `--tools`，支持 `PI_RT_CODEMODE=1`
+- 出站治理：宿主进度播报（8s/30s/90s）、同线程忙碌自动排队接力、出站去重与 `recentlySent` 回注
 - 主动播报：`send` 工具，每任务 3 条上限，只能发当前会话
 - 并发文件锁：路径级租约 + TTL 自愈 + 跑前跑后哈希对比（不依赖配合的冲突发现）
 - 文档知识库：切分 / 向量 / `knowledge_search`，与记忆严格分离
-- 自我修改：人格与 MCP 配置可申请修改，人工批准 + 精确回滚，`src/**` 永不可改
+- 自我修改：人格与 MCP 配置可申请修改，人工批准 + 精确回滚，`src/**` 永不可改，防路径穿越与内联执行
 - 记忆冲突：偏好槽位去重（写入）、precedence 段（注入）、preference_violation 事件（校验）
 - 冲突裁决：可信度 × 时效，平局报 contested
-- 检索：bge-m3（1024 维）+ 阈值 0.55，基准 recall@5 97% / precision@5 74%
+- 检索：支持 SQLite 余弦 / Qdrant（增量同步 + 向量回填）/ Mem0 切换；bge-m3（1024 维）+ 阈值 0.55，基准 recall@5 97% / precision@5 74%
 - 提醒：飞书与 QQ 双通道都已有投递循环
 
 **已知缺口：**

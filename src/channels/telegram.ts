@@ -80,7 +80,8 @@ export class TelegramChannel {
           [message.from.first_name, message.from.last_name].filter(Boolean).join(" ") ||
           message.from.username ||
           `tg_${message.from.id}`;
-        await onMessage({
+        // 异步派发，避免慢任务阻塞 getUpdates 轮询，确保「停」与追问能立即到达。
+        void onMessage({
           channel: "telegram",
           chatId,
           chatType: message.chat.type === "private" ? "dm" : "group",
@@ -89,7 +90,7 @@ export class TelegramChannel {
           text: message.text,
           messageId: String(message.message_id),
           timestamp: new Date(message.date * 1_000).toISOString(),
-        });
+        }).catch((error) => console.error(`telegram handler: ${error instanceof Error ? error.message : String(error)}`));
       }
     }
   }

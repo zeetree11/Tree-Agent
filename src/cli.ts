@@ -16,10 +16,10 @@ import { PiRpc } from "./rpc.ts";
 import { runTask } from "./worker.ts";
 import { Members } from "./members.ts";
 import { ShortStateStore, parseTtl } from "./short-state.ts";
-import { ReminderStore, extractReminderDirectives, parseWhen } from "./reminders.ts";
+import { ReminderStore } from "./reminders.ts";
 import { enforceBrevity } from "./brevity.ts";
 import { embedText } from "../mcp/lib/embed.mjs";
-import { ApprovalStore, extractAskDirectives, parseDecision } from "./approval.ts";
+import { ApprovalStore } from "./approval.ts";
 import { NoteStore } from "./fanout.ts";
 import { FileLockStore } from "./file-lock.ts";
 import { KnowledgeStore, formatHits } from "./knowledge.ts";
@@ -27,9 +27,8 @@ import { ProposalStore } from "./proposal.ts";
 import { buildDigest as buildDailyDigest, digestDue, formatDigest } from "./digest.ts";
 import { attachmentNote, saveAttachment } from "./inbound.ts";
 import { InterruptRegistry, isStopCommand } from "./interrupt.ts";
-import { violations } from "./preference.ts";
-import { resolvePreferences } from "./preference.ts";
-import { FeedbackStore, appendCases, isComplaint } from "./feedback.ts";
+import { FeedbackStore, appendCases } from "./feedback.ts";
+import { captureComplaintIfAny, postProcessReply, resolvePendingApproval, resolvePendingProposal } from "./turn.ts";
 import { discoverSkills, formatSkills } from "./skills.ts";
 import { extractAttachments, softenMention } from "./attachments.ts";
 import { formatReport, runRecallBench } from "./bench.ts";
@@ -1018,6 +1017,7 @@ async function cmdServe(args: string[]): Promise<number> {
   const reminderStore = new ReminderStore(DATA_DIR);
   const proposals = new ProposalStore(DATA_DIR);
   const feedback = new FeedbackStore(DATA_DIR);
+  const locks = new FileLockStore(DATA_DIR);
 
   // Orchestration control API. The agent reaches it through the `orchestrate` MCP tool; the runtime stays the
   // only owner of the task queue. Children run on their own threads (`#subN`) so their context and
@@ -1025,8 +1025,9 @@ async function cmdServe(args: string[]): Promise<number> {
   const childGate = new Gate(3, 0);
   const control = await startControlServer({
     notes: new NoteStore(DATA_DIR),
-    locks: new FileLockStore(DATA_DIR),
+    locks,
     proposals,
+    dbPath: DB_PATH,
     defaultThread: "orchestrate",
     log: (message) => dim(message),
     recordEvent: (type, payload) => store.appendEvent("", type, payload),
@@ -1034,7 +1035,7 @@ async function cmdServe(args: string[]): Promise<number> {
       create: ({ key, content, category, importance, thread }) =>
         memory.apply({
           action: "create",
-          target: { type: "self" },
+          targetType: "self",
           category: (category as never) ?? "fact",
           key,
           content,
@@ -1062,10 +1063,14 @@ async function cmdServe(args: string[]): Promise<number> {
           : undefined;
       },
     },
-    runChild: async ({ prompt, thread, index }) => {
+    onOrchestrationReport: ({ thread, text }) => {
+      store.addConversationEvent(thread, "agent", "assistant", text, null);
+    },
+    runChild: async ({ prompt, thread, index, signal }) => {
       const childThread = `${thread}#sub${index}`;
       const childTask = store.createTask(prompt, cfg.workspace, childThread);
-      return runTask(store, cfg, store.getTask(childTask)!, { onStatus: dim }, memory, childGate);
+      store.markRunning(childTask);
+      return runTask(store, cfg, store.getTask(childTask)!, { onStatus: dim, signal, fanoutDepth: 1 }, memory, childGate);
     },
   });
   dim(`orchestrate API listening on 127.0.0.1:${control.port}`);
@@ -1112,11 +1117,15 @@ async function cmdServe(args: string[]): Promise<number> {
 
   // 重启后处理孤儿编排：它们不会自己完成，留着 running 会让人以为还在跑。
   try {
-    const stale = new OrchestrationStore(DB_PATH).unfinished();
-    if (stale.length > 0) {
-      const store2 = new OrchestrationStore(DB_PATH);
-      for (const run of stale) store2.finish(run.id, "failed", { error: "进程重启中断" });
-      dim(`[编排] ${stale.length} 条运行中的记录因重启标记为失败`);
+    const orchStore = new OrchestrationStore(DB_PATH);
+    try {
+      const stale = orchStore.unfinished();
+      if (stale.length > 0) {
+        for (const run of stale) orchStore.finish(run.id, "failed", { error: "进程重启中断" });
+        dim(`[编排] ${stale.length} 条运行中的记录因重启标记为失败`);
+      }
+    } finally {
+      orchStore.close();
     }
   } catch (error) {
     dim(`[编排] 清理孤儿记录失败：${(error as Error).message}`);
@@ -1138,45 +1147,36 @@ async function cmdServe(args: string[]): Promise<number> {
     // purpose is to affect a task that is already running.
     if (isStopCommand(message.text)) {
       const thread = `${message.channel}:${message.chatId}`;
-      const stopped = interrupts.abort(thread);
-      store.appendEvent("", "task_interrupt", { thread, stopped, text: message.text });
+      const stoppedTask = interrupts.abort(thread);
+      const stoppedOrch = control.abortOrchestration(thread);
+      const stopped = stoppedTask || stoppedOrch;
+      store.appendEvent("", "task_interrupt", { thread, stopped, stoppedTask, stoppedOrch, text: message.text });
       await send(message.chatId, stopped ? "好，停了。" : "现在没有在跑的任务。");
       return;
     }
 
     // Self-modification proposals are decided before anything else: "同意" here means "change
     // your own capability surface", which must not be confused with a tool approval.
-    const pendingProposal = proposals.pendingFor(`${message.channel}:${message.chatId}`);
-    const proposalDecision = pendingProposal ? parseDecision(message.text) : null;
-    if (pendingProposal && proposalDecision) {
-      const result =
-        proposalDecision === "approved" ? proposals.apply(pendingProposal.id) : proposals.reject(pendingProposal.id);
-      const isMcp = pendingProposal.path.startsWith("mcp:");
-      const label = isMcp ? `MCP server「${pendingProposal.path.slice(4)}」` : pendingProposal.path;
-      await send(
-        message.chatId,
-        result?.status === "applied"
-          ? `好，已应用：${label}。${isMcp ? "下一条消息起这个工具可用。" : "下一轮对话起生效。"}`
-          : `好，没动：${label}。`,
-      );
+    const threadKey = `${message.channel}:${message.chatId}`;
+    const proposalOutcome = resolvePendingProposal(proposals, threadKey, message.text);
+    if (proposalOutcome.handled) {
+      await send(message.chatId, proposalOutcome.reply);
       return;
     }
 
     // A reply of "同意"/"拒绝" belongs to a parked approval, not to a new task. Checked before
     // ingest so the decision never pollutes the conversation as a user turn.
-    const pendingApproval = approvals.pendingFor(`${message.channel}:${message.chatId}`);
-    const decision = pendingApproval ? parseDecision(message.text) : null;
-    if (pendingApproval && decision) {
-      approvals.decide(pendingApproval.id, decision, { approvedBy: message.externalId });
-      if (decision === "denied") {
-        await send(message.chatId, "好，取消。");
+    const approvalOutcome = resolvePendingApproval(approvals, threadKey, message.text, message.externalId);
+    if (approvalOutcome.handled) {
+      if (approvalOutcome.decision === "denied") {
+        await send(message.chatId, approvalOutcome.reply);
         return;
       }
       // Re-run the original request now that it has consent. The task is re-created rather than
       // resumed because pi sessions are one-shot; what carries over is the request, not a half
       // finished tool loop.
       await send(message.chatId, "收到，继续。");
-      const retryId = store.createTask(pendingApproval.request, cfg.workspace, `${message.channel}:${message.chatId}`);
+      const retryId = store.createTask(approvalOutcome.request, cfg.workspace, threadKey);
       try {
         const reply = await runTask(store, cfg, store.getTask(retryId)!, { onStatus: dim, recordUserEvent: false }, memory);
         await send(message.chatId, reply);
@@ -1194,14 +1194,7 @@ async function cmdServe(args: string[]): Promise<number> {
       return;
     }
     const result = ingest(deps, message);
-    // Bind the proactive sender before the task runs: a `send` tool call must reach the
-    // conversation that is being answered, and the per-task quota restarts here.
     channelSenders.set(result.thread, (text) => send(message.chatId, text));
-    control.setSession(
-      result.thread,
-      (text) => send(message.chatId, text),
-      media ? (filePath, caption) => media(message.chatId, filePath, caption) : undefined,
-    );
     if (result.duplicate) {
       dim(`duplicate message ${message.messageId} ignored`);
       return;
@@ -1209,12 +1202,24 @@ async function cmdServe(args: string[]): Promise<number> {
     dim(`event #${result.eventId} ${result.speaker} @ ${result.thread}`);
     // A complaint is the cheapest possible failure signal, and it arrives exactly when the failure
     // does. Capture the pair it refers to as a draft; nothing becomes a test without review.
-    if (isComplaint(message.text)) {
-      const captured = feedback.captureFromThread(result.thread, message.text);
-      if (captured) dim(`badcase #${captured.id} 已记录（草稿，待审）`);
+    captureComplaintIfAny(feedback, result.thread, message.text, dim);
+    // 同线程上一条还在处理时，不直接抛 interrupts.start 异常吃掉消息，而是入队并在结束后由 drainQueue 接力回复。
+    if (busy.has(result.thread) || interrupts.current(result.thread)) {
+      store.createTask(message.text, cfg.workspace, result.thread);
+      dim(`线程 ${result.thread} 忙碌，消息已排队等待上一条结束`);
+      await send(message.chatId, "上一条还在处理，这条我先记下排队，处理完马上回你。").catch(() => {});
+      return;
     }
+    // Bind the proactive sender before the task runs: a `send` tool call must reach the
+    // conversation that is being answered, and the per-task quota restarts here.
+    control.setSession(
+      result.thread,
+      (text) => send(message.chatId, text),
+      media ? (filePath, caption) => media(message.chatId, filePath, caption) : undefined,
+    );
     busy.add(result.thread);
     const taskId = store.createTask(message.text, cfg.workspace, result.thread);
+    store.markRunning(taskId);
     const running = interrupts.start(result.thread, taskId);
     // 进度播报由宿主负责，不指望模型记得说：长任务里"安静"比"啰嗦"更糟。
     const progressTimers = [8_000, 30_000, 90_000].map((at, index) =>
@@ -1233,61 +1238,26 @@ async function cmdServe(args: string[]): Promise<number> {
         { onStatus: dim, recordUserEvent: false, signal: running.controller.signal },
         memory,
       );
-      // Reminder tokens are parsed here rather than per channel: otherwise the QQ branch owned
-      // the only parser and Feishu could never schedule one.
-      const reminderDirectives = extractReminderDirectives(reply);
-      for (const directive of reminderDirectives.reminders) {
-        const dueAt = parseWhen(directive.when);
-        if (!dueAt || dueAt.getTime() <= Date.now()) continue;
-        if (reminderStore.findDuplicate(result.thread, directive.text, dueAt)) continue;
-        reminderStore.add({
+      const outcome = postProcessReply(
+        { store, memory, reminders: reminderStore, approvals, log: dim },
+        {
+          reply,
           thread: result.thread,
           channel: message.channel,
           chatId: message.chatId,
-          text: directive.text,
-          dueAt,
-        });
-        dim(`提醒已登记：${directive.text} @ ${dueAt.toISOString()}`);
-      }
-      const replyAfterReminders = reminderDirectives.cleaned;
-
-      // An `<!--ask: ...-->` token parks the task: the question is what the user sees, and the
-      // original request is stored so a "同意" can resume it without copy-paste.
-      const asks = extractAskDirectives(replyAfterReminders);
-      if (asks.asks.length > 0) {
-        const approval = approvals.request({
-          thread: result.thread,
           taskId,
-          action: asks.asks[0].action,
-          request: message.text,
-        });
-        dim(`approval #${approval.id} parked: ${approval.action}`);
-        await send(message.chatId, asks.cleaned || approval.prompt);
-        if (asks.cleaned) await send(message.chatId, approval.prompt);
+          requestText: message.text,
+        },
+      );
+      if (outcome.kind === "approval") {
+        await send(message.chatId, outcome.cleaned || outcome.approval.prompt);
+        if (outcome.cleaned) await send(message.chatId, outcome.approval.prompt);
         return;
       }
-      // Deterministic attachment fallback: if the reply names a workspace file, deliver it even
-      // when the model forgot to use `send`. Instruction-following is not a guarantee; reading the
-      // reply is.
-      // Guard: a reply that still uses a superseded preference value is recorded, not rewritten.
-      // Rewriting would hide the bug; the event is what makes the frequency measurable.
-      try {
-        const prefs = store ? memory.list(undefined, true).filter((row) => row.category === "preference") : [];
-        const resolved = resolvePreferences(prefs);
-        if (resolved.outdated.length > 0) {
-          const hits = violations(replyAfterReminders, resolved);
-          if (hits.length > 0) {
-            store.appendEvent(taskId, "preference_violation", { hits });
-            dim(`偏好违规：用了 ${hits.map((h) => h.staleValue).join(",")}，当前应为 ${hits[0].currentValue}`);
-          }
-        }
-      } catch (error) {
-        dim(`偏好检查失败（不影响回复）：${(error as Error).message}`);
-      }
 
-      let finalReply = replyAfterReminders;
+      let finalReply = outcome.text;
       if (media) {
-        const attachments = extractAttachments(replyAfterReminders, { workspace: cfg.workspace, max: 2 });
+        const attachments = extractAttachments(outcome.text, { workspace: cfg.workspace, max: 2 });
         for (const attachment of attachments) {
           try {
             await media(message.chatId, attachment.path, undefined);
@@ -1296,7 +1266,7 @@ async function cmdServe(args: string[]): Promise<number> {
             dim(`附件发送失败：${(error as Error).message}`);
           }
         }
-        if (attachments.length > 0) finalReply = softenMention(replyAfterReminders, attachments, cfg.workspace);
+        if (attachments.length > 0) finalReply = softenMention(outcome.text, attachments, cfg.workspace);
       }
       await send(message.chatId, finalReply);
       const pending = store.pendingTurnCount(result.thread);
@@ -1338,7 +1308,7 @@ async function cmdServe(args: string[]): Promise<number> {
     draining = true;
     try {
       for (;;) {
-        const next = store.claimNext(busy);
+        const next = store.claimNext(new Set(), busy);
         if (!next) break;
         busy.add(next.thread);
         const replySender = channelSenders.get(next.thread);
@@ -1348,16 +1318,30 @@ async function cmdServe(args: string[]): Promise<number> {
           busy.delete(next.thread);
           continue;
         }
+        const running = interrupts.start(next.thread, next.id);
         try {
           console.log(`drain: 执行积压任务 ${next.id}`);
-          const reply = await runTask(store, cfg, next, { onStatus: dim }, memory);
+          control.setSession(next.thread, replySender);
+          const reply = await runTask(
+            store,
+            cfg,
+            next,
+            { onStatus: dim, recordUserEvent: false, signal: running.controller.signal },
+            memory,
+          );
           store.finishTask(next.id, reply);
           await replySender(reply);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
-          store.failTask(next.id, reason);
-          await replySender(`执行失败：${reason.slice(0, 300)}`).catch(() => {});
+          if (/abort|停止/i.test(reason) || running.controller.signal.aborted) {
+            store.failTask(next.id, "已停止");
+            await replySender("已停止。").catch(() => {});
+          } else {
+            store.failTask(next.id, reason);
+            await replySender(`执行失败：${reason.slice(0, 300)}`).catch(() => {});
+          }
         } finally {
+          interrupts.finish(next.thread);
           busy.delete(next.thread);
         }
       }
@@ -1478,6 +1462,7 @@ async function cmdServe(args: string[]): Promise<number> {
             },
             input,
           ),
+        onStop: (chatId) => control.abortOrchestration(webThread(chatId)),
       });
       const stopWebReminders = setInterval(() => {
         void (async () => {
@@ -1500,6 +1485,7 @@ async function cmdServe(args: string[]): Promise<number> {
       if (!providedToken) console.log(`web token: ${token}`);
       await new Promise<void>((resolve) => controller.signal.addEventListener("abort", () => resolve()));
       clearInterval(stopWebReminders);
+      knowledge.close();
       shortState.close();
       await server.close();
       return 0;
@@ -1667,11 +1653,12 @@ async function cmdServe(args: string[]): Promise<number> {
     controller.signal.addEventListener("abort", () => clearInterval(stopFeishuReminders));
     reminderStore.pending().length > 0 &&
       console.log(`待触发提醒 ${reminderStore.pending().length} 条`);
-    startDailyDigest({
+    const stopDailyDigest = startDailyDigest({
       channel: "feishu",
       send: (chatId, text) => sender!.send(chatId, text),
       log: (message) => dim(message),
     });
+    controller.signal.addEventListener("abort", () => stopDailyDigest());
     await sender!.serve((message) =>
       handler(
         message,
@@ -1686,10 +1673,18 @@ async function cmdServe(args: string[]): Promise<number> {
       ),
     );
     await new Promise<void>((resolve) => controller.signal.addEventListener("abort", () => resolve()));
+    stopDailyDigest();
     sender!.close();
     return 0;
   } finally {
     if (maintenanceTimer) clearInterval(maintenanceTimer);
+    stopIndexLoop();
+    await control.close().catch(() => {});
+    locks.close();
+    feedback.close();
+    proposals.close();
+    reminderStore.close();
+    approvals.close();
     memory.close();
     members.close();
     store.close();
@@ -1886,42 +1881,50 @@ async function main(): Promise<number> {
       // Backfill vectors for rows written before retrieval existed. Idempotent: only rows with
       // a NULL embedding are touched, so it is safe to run on every deploy.
       const store = new MemoryStore(DATA_DIR, loadConfig().ownerName);
-      const pending = store.needingEmbedding(200);
-      if (pending.length === 0) {
+      try {
+        const pending = store.needingEmbedding(200);
+        if (pending.length === 0) {
+          const stats = store.embeddingStats();
+          console.log(`无需回填：${stats.embedded}/${stats.total} 条已有向量（模型 ${stats.models.join(",") || "无"}）`);
+          return 0;
+        }
+        let done = 0;
+        let model = "";
+        for (const item of pending) {
+          const embedded = await embedText(item.text);
+          store.setEmbedding(item.id, embedded.vector, embedded.model);
+          model = embedded.model;
+          done += 1;
+        }
         const stats = store.embeddingStats();
-        console.log(`无需回填：${stats.embedded}/${stats.total} 条已有向量（模型 ${stats.models.join(",") || "无"}）`);
+        console.log(`已回填 ${done} 条向量（模型 ${model}），当前 ${stats.embedded}/${stats.total}`);
         return 0;
+      } finally {
+        store.close();
       }
-      let done = 0;
-      let model = "";
-      for (const item of pending) {
-        const embedded = await embedText(item.text);
-        store.setEmbedding(item.id, embedded.vector, embedded.model);
-        model = embedded.model;
-        done += 1;
-      }
-      const stats = store.embeddingStats();
-      console.log(`已回填 ${done} 条向量（模型 ${model}），当前 ${stats.embedded}/${stats.total}`);
-      return 0;
     }
     case "memory-search": {
       const store = new MemoryStore(DATA_DIR, loadConfig().ownerName);
-      const query = rest.join(" ").trim();
-      if (!query) {
-        console.log("用法：memory-search <查询>");
-        return 1;
-      }
-      const embedded = await embedText(query);
-      const hits = store.similaritySearch(embedded.vector, { limit: 5, model: embedded.model });
-      if (hits.length === 0) {
-        console.log(`没有命中（模型 ${embedded.model}）`);
+      try {
+        const query = rest.join(" ").trim();
+        if (!query) {
+          console.log("用法：memory-search <查询>");
+          return 1;
+        }
+        const embedded = await embedText(query);
+        const hits = store.similaritySearch(embedded.vector, { limit: 5, model: embedded.model });
+        if (hits.length === 0) {
+          console.log(`没有命中（模型 ${embedded.model}）`);
+          return 0;
+        }
+        for (const { row, score } of hits) {
+          console.log(`${score.toFixed(3)}  ${row.content}`);
+          if (row.evidence_quote) console.log(`        证据 #${row.evidence_event_id}：「${row.evidence_quote}」`);
+        }
         return 0;
+      } finally {
+        store.close();
       }
-      for (const { row, score } of hits) {
-        console.log(`${score.toFixed(3)}  ${row.content}`);
-        if (row.evidenceQuote) console.log(`        证据 #${row.evidenceEventId}：「${row.evidenceQuote}」`);
-      }
-      return 0;
     }
     case "bench": {
       const sub = rest[0] ?? "recall";
@@ -2149,7 +2152,6 @@ async function main(): Promise<number> {
     case "stats":
       return cmdStats();
     case "eval":
-    case "bench":
       return cmdEval(rest);
     case "eval-context":
     case "bench-ctx":

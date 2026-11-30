@@ -155,6 +155,10 @@ export class FeedbackStore {
       source: "real-usage",
     };
   }
+
+  close(): void {
+    this.db.close();
+  }
 }
 
 /** Append accepted cases to a JSON file, keeping it valid and de-duplicated by id. */

@@ -268,6 +268,7 @@ const reminders = new ReminderStore(dir);
 const feedback = new FeedbackStore(dir);
 const seen = [];
 
+let stoppedBgChat = null;
 const live = await startWebServer({
   port: 0,
   host: "127.0.0.1",
@@ -276,6 +277,13 @@ const live = await startWebServer({
   sessions: () => listWebSessions(store),
   session: (chatId) => readWebSession(store, chatId, {}, dir),
   inspect: () => ({}),
+  onStop: (chatId) => {
+    if (chatId === "c_bg") {
+      stoppedBgChat = chatId;
+      return true;
+    }
+    return false;
+  },
   turn: (input) =>
     runWebTurn(
       {
@@ -333,11 +341,21 @@ check("turn is persisted on the web thread", saved.messages.length === 2 && save
 check("thread name is channel scoped", webThread("c_live") === "web:c_live");
 check("executor saw the user text", seen[0] === "这个仓库是做什么的" && seen.length === 1, JSON.stringify(seen));
 
+const bgStop = await fetch(`http://127.0.0.1:${live.port}/api/sessions/c_bg/stop`, {
+  method: "POST",
+  headers: { authorization: `Bearer ${live.token}` },
+});
+check("stop forwards to background orchestration hook", bgStop.status === 200 && stoppedBgChat === "c_bg");
+
 await live.close();
+feedback.close();
+reminders.close();
+proposals.close();
+approvals.close();
 memoryStore.close();
 members.close();
 store.close();
-try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows 句柄未释放 */ }
+rmSync(dir, { recursive: true, force: true });
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

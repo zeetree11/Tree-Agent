@@ -3,20 +3,20 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import type { ApprovalStore } from "../approval.ts";
-import { extractAskDirectives, parseDecision } from "../approval.ts";
+import { extractAskDirectives } from "../approval.ts";
 import { extractAttachments } from "../attachments.ts";
 import type { RuntimeConfig } from "../config.ts";
 import type { Store } from "../db.ts";
-import { isComplaint, type FeedbackStore } from "../feedback.ts";
+import type { FeedbackStore } from "../feedback.ts";
 import { ingest, type GatewayDeps } from "../gateway.ts";
 import type { KnowledgeStore } from "../knowledge.ts";
 import type { MemoryStore } from "../memory.ts";
 import { readContracts, readSoul, contractsUsage, personaUsage } from "../persona.ts";
 import type { ProposalStore } from "../proposal.ts";
-import { violations, resolvePreferences } from "../preference.ts";
-import { extractReminderDirectives, parseWhen, type ReminderStore } from "../reminders.ts";
+import { extractReminderDirectives, type ReminderStore } from "../reminders.ts";
 import { discoverSkills } from "../skills.ts";
 import { listMcpServers } from "../tools-report.ts";
+import { captureComplaintIfAny, postProcessReply, resolvePendingApproval, resolvePendingProposal } from "../turn.ts";
 import { RunAbortedError, type RunActivity, type RunHooks, runTask } from "../worker.ts";
 
 /**
@@ -397,33 +397,20 @@ export async function runWebTurn(
     return;
   }
 
-  const pendingProposal = deps.proposals.pendingFor(thread);
-  const proposalDecision = pendingProposal ? parseDecision(text) : null;
-  if (pendingProposal && proposalDecision) {
-    const result = proposalDecision === "approved" ? deps.proposals.apply(pendingProposal.id) : deps.proposals.reject(pendingProposal.id);
-    const isMcp = pendingProposal.path.startsWith("mcp:");
-    const label = isMcp ? `MCP server「${pendingProposal.path.slice(4)}」` : pendingProposal.path;
-    emit({
-      type: "done",
-      taskId: "",
-      text:
-        result?.status === "applied"
-          ? `好，已应用：${label}。${isMcp ? "下一条消息起这个工具可用。" : "下一轮对话起生效。"}`
-          : `好，没动：${label}。`,
-    });
+  const proposalOutcome = resolvePendingProposal(deps.proposals, thread, text);
+  if (proposalOutcome.handled) {
+    emit({ type: "done", taskId: "", text: proposalOutcome.reply });
     return;
   }
 
-  const pendingApproval = deps.approvals.pendingFor(thread);
-  const decision = pendingApproval ? parseDecision(text) : null;
-  if (pendingApproval && decision) {
-    deps.approvals.decide(pendingApproval.id, decision, { approvedBy: "web" });
-    if (decision === "denied") {
-      emit({ type: "done", text: "好，取消。", taskId: "" });
+  const approvalOutcome = resolvePendingApproval(deps.approvals, thread, text, "web");
+  if (approvalOutcome.handled) {
+    if (approvalOutcome.decision === "denied") {
+      emit({ type: "done", text: approvalOutcome.reply, taskId: "" });
       return;
     }
     emit({ type: "status", message: "收到，继续。" });
-    const retryId = deps.store.createTask(pendingApproval.request, deps.cfg.workspace, thread);
+    const retryId = deps.store.createTask(approvalOutcome.request, deps.cfg.workspace, thread);
     try {
       const reply = await execute(deps.store, deps.cfg, deps.store.getTask(retryId)!, hooksFor(emit, signal), deps.memory);
       emit({ type: "done", text: presentAssistantText(reply), taskId: retryId, stopped: signal.aborted });
@@ -460,10 +447,7 @@ export async function runWebTurn(
     },
   );
 
-  if (isComplaint(text)) {
-    const captured = deps.feedback.captureFromThread(result.thread, text);
-    if (captured) log(`badcase #${captured.id} 已记录（草稿，待审）`);
-  }
+  captureComplaintIfAny(deps.feedback, result.thread, text, log);
 
   deps.busy.add(result.thread);
   let taskId = "";
@@ -476,49 +460,24 @@ export async function runWebTurn(
       hooksFor(emit, signal, false),
       deps.memory,
     );
-    const reminders = extractReminderDirectives(reply);
-    for (const directive of reminders.reminders) {
-      const dueAt = parseWhen(directive.when);
-      if (!dueAt || dueAt.getTime() <= Date.now()) continue;
-      if (deps.reminders.findDuplicate(result.thread, directive.text, dueAt)) continue;
-      deps.reminders.add({
+    const outcome = postProcessReply(
+      { store: deps.store, memory: deps.memory, reminders: deps.reminders, approvals: deps.approvals, log },
+      {
+        reply,
         thread: result.thread,
         channel: WEB_CHANNEL,
         chatId: input.chatId,
-        text: directive.text,
-        dueAt,
-      });
-      log(`提醒已登记：${directive.text} @ ${dueAt.toISOString()}`);
-    }
-    const asks = extractAskDirectives(reminders.cleaned);
-    if (asks.asks.length > 0) {
-      const approval = deps.approvals.request({
-        thread: result.thread,
         taskId,
-        action: asks.asks[0].action,
-        request: text,
-      });
-      log(`approval #${approval.id} parked: ${approval.action}`);
-      const visible = [asks.cleaned, approval.prompt].filter(Boolean).join("\n\n");
+        requestText: text,
+      },
+    );
+    if (outcome.kind === "approval") {
+      const visible = [outcome.cleaned, outcome.approval.prompt].filter(Boolean).join("\n\n");
       emit({ type: "done", text: visible, taskId, stopped: signal.aborted });
       return;
     }
 
-    try {
-      const prefs = deps.memory.list(undefined, true).filter((row) => row.category === "preference");
-      const resolved = resolvePreferences(prefs);
-      if (resolved.outdated.length > 0) {
-        const hits = violations(reminders.cleaned, resolved);
-        if (hits.length > 0) {
-          deps.store.appendEvent(taskId, "preference_violation", { hits });
-          log(`偏好违规：用了 ${hits.map((hit) => hit.staleValue).join(",")}`);
-        }
-      }
-    } catch (error) {
-      log(`偏好检查失败（不影响回复）：${error instanceof Error ? error.message : String(error)}`);
-    }
-
-    for (const file of attachmentViews(reminders.cleaned, deps.cfg.workspace)) {
+    for (const file of attachmentViews(outcome.text, deps.cfg.workspace)) {
       emit({ type: "attachment", name: file.name, path: file.path, bytes: file.bytes });
     }
 
@@ -527,7 +486,7 @@ export async function runWebTurn(
       log(`累积 ${pending} 轮，提炼记忆…`);
       await deps.distill(result.thread);
     }
-    emit({ type: "done", text: reminders.cleaned, taskId, stopped: signal.aborted });
+    emit({ type: "done", text: outcome.text, taskId, stopped: signal.aborted });
   } catch (error) {
     emitStoppedOrError(emit, signal, error, taskId);
   } finally {
@@ -571,6 +530,8 @@ export type WebServerOptions = {
   session: (chatId: string) => WebSessionDetail;
   inspect: (section: string, params: URLSearchParams) => unknown;
   turn: (input: { chatId: string; text: string; messageId?: string; emit: (event: WebEvent) => void; signal: AbortSignal }) => Promise<void>;
+  /** Optional hook to abort background work (e.g. async orchestration) when Stop is clicked. */
+  onStop?: (chatId: string) => boolean;
 };
 
 export type WebServer = { port: number; host: string; token: string; close: () => Promise<void> };
@@ -699,11 +660,12 @@ export function startWebServer(options: WebServerOptions): Promise<WebServer> {
     if (request.method === "POST" && stopMatch) {
       const chatId = decodeURIComponent(stopMatch[1]);
       const current = inflight.get(chatId);
-      if (!current) {
+      const stoppedBackground = options.onStop?.(chatId) ?? false;
+      if (!current && !stoppedBackground) {
         json(response, request, 404, { error: "没有进行中的回复" }, origin);
         return;
       }
-      current.abort();
+      current?.abort();
       json(response, request, 200, { ok: true }, origin);
       return;
     }

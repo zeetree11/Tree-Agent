@@ -9,6 +9,7 @@ import { buildSplitPrompt, parseSubtasks, runWithLimit, type ChildSpec } from ".
 import { buildSeedPrompt, orchestrate, parseSeeds } from "./orchestrate-run.ts";
 import { OrchestrationStore } from "./orchestrations.ts";
 import { OutboundLog, outboundKey } from "./outbound.ts";
+import { DB_PATH } from "./config.ts";
 
 /**
  * Local control API.
@@ -28,7 +29,7 @@ import { OutboundLog, outboundKey } from "./outbound.ts";
  */
 export type ControlDeps = {
   /** Run one child task and return its text. Index 0 is reserved for the split step. */
-  runChild: (input: { prompt: string; thread: string; index: number; parentTaskId?: string }) => Promise<string>;
+  runChild: (input: { prompt: string; thread: string; index: number; parentTaskId?: string; signal?: AbortSignal }) => Promise<string>;
   notes: NoteStore;
   maxChildren?: number;
   concurrency?: number;
@@ -43,7 +44,13 @@ export type ControlDeps = {
   /** Controlled self-modification: persona files and MCP server entries. */
   /** 记忆库 CRUD：走运行时，保证同一时刻只有一个写者。 */
   memory?: {
-    create: (input: { key: string; content: string; category?: string; importance?: number; thread?: string | null }) => { id?: number; status?: string };
+    create: (input: { key: string; content: string; category?: string; importance?: number; thread?: string | null }) => {
+      id?: number | null;
+      action?: string;
+      status?: string;
+      key?: string;
+      reason?: string;
+    };
     update: (input: { id: number; content?: string; importance?: number }) => boolean;
     remove: (input: { id: number }) => boolean;
     list: (input: { limit?: number; category?: string }) => Array<Record<string, unknown>>;
@@ -51,16 +58,24 @@ export type ControlDeps = {
   };
   /** 出站幂等与发送记录；缺省时用默认库。 */
   outbound?: OutboundLog;
+  /** 异步编排记录表；缺省时用默认库。 */
+  orchestrations?: OrchestrationStore;
+  /** 覆盖默认数据库路径（缺省走 PI_RT_DB ?? DB_PATH）。 */
+  dbPath?: string;
   proposals?: ProposalStore;
   log?: (message: string) => void;
   /** Persist an orchestration event. Without this, a run leaves no trace after the console scrolls. */
   recordEvent?: (type: string, payload: unknown) => void;
+  /** Called when an async orchestration finishes so the runtime can also persist the report into conversation history. */
+  onOrchestrationReport?: (input: { runId: string; thread: string; text: string; status: "done" | "failed" | "stopped" }) => void;
 };
 
 export type ControlServer = {
   port: number;
   /** Bind the sender + reset the quota for the task that is starting. */
   setSession: (thread: string, sendText: (text: string) => Promise<void>, sendFile?: (path: string, caption?: string) => Promise<void>) => void;
+  /** Abort an in-flight async orchestration (optionally scoped to one thread). */
+  abortOrchestration: (thread?: string) => boolean;
   close: () => Promise<void>;
 };
 
@@ -96,10 +111,14 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
   // the flag never clears and every later call answers "already running" forever. A lease with a
   // hard expiry turns that permanent deadlock into a bounded wait.
   // 异步编排的记录表：派发即返回，完成后按 chatId 汇报；进程重启也能续报。
-  const outbound = deps.outbound ?? new OutboundLog(process.env.PI_RT_DB ?? "/data/runtime.db");
-  const orchestrationRecords = new OrchestrationStore(process.env.PI_RT_DB ?? "/data/runtime.db");
+  const defaultDbPath = deps.dbPath ?? process.env.PI_RT_DB ?? DB_PATH;
+  const ownsOutbound = !deps.outbound;
+  const outbound = deps.outbound ?? new OutboundLog(defaultDbPath);
+  const ownsOrchestrations = !deps.orchestrations;
+  const orchestrationRecords = deps.orchestrations ?? new OrchestrationStore(defaultDbPath);
   const MAX_RUN_MS = Number(process.env.PI_RT_ORCHESTRATE_MAX_MS ?? process.env.PI_RT_FANOUT_MAX_MS ?? 900_000);
   let runningSince: number | null = null;
+  let activeRun: { id: string; thread: string; controller: AbortController } | null = null;
   const isRunning = () => runningSince !== null && Date.now() - runningSince < MAX_RUN_MS;
 
   // Proactive sends are quota-limited per task. `send` exists so a long task can report
@@ -438,16 +457,46 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
           // PI_RT_ORCHESTRATE_ASYNC=0 回到同步实现（回滚开关）。
           if (process.env.PI_RT_ORCHESTRATE_ASYNC !== "0") {
             const runId = `orch_${Date.now().toString(36)}`;
-            const thread = deps.defaultThread ?? "default";
-            orchestrationRecords.create({ id: runId, thread, channel: "api", chatId: thread, goal });
+            const targetThread = sendWindowThread || thread;
+            const sep = targetThread.indexOf(":");
+            const channel = sep > 0 ? targetThread.slice(0, sep) : "api";
+            const chatId = sep > 0 ? targetThread.slice(sep + 1) : targetThread;
+            // 派发时锁住当前会话的发送函数，避免后续其它会话调用 setSession 覆盖汇报目标。
+            const reportSender = sender ?? deps.sendText ?? null;
+            const runController = new AbortController();
+            activeRun = { id: runId, thread: targetThread, controller: runController };
+            orchestrationRecords.create({ id: runId, thread: targetThread, channel, chatId, goal });
             deps.recordEvent?.("orchestration_start", { runId, goal: goal.slice(0, 120), count });
+            const deliverReport = async (text: string, status: "done" | "failed" | "stopped") => {
+              try {
+                deps.onOrchestrationReport?.({ runId, thread: targetThread, text, status });
+              } catch {
+                /* best-effort history write */
+              }
+              if (reportSender) {
+                try {
+                  await reportSender(text);
+                } catch {
+                  /* stream/channel may have closed; record stays in DB */
+                }
+              }
+            };
             void (async () => {
               try {
-                const seedsOut = await deps.runChild({ prompt: buildSeedPrompt(goal, count), thread, index: 0 });
+                const seedsOut = await deps.runChild({
+                  prompt: buildSeedPrompt(goal, count),
+                  thread: targetThread,
+                  index: 0,
+                  signal: runController.signal,
+                });
+                if (runController.signal.aborted) {
+                  orchestrationRecords.finish(runId, "stopped", { error: "用户要求停止" });
+                  return;
+                }
                 const seeds = parseSeeds(seedsOut, count);
                 if (seeds.length === 0) {
                   orchestrationRecords.finish(runId, "failed", { error: "拆分失败：模型没有返回可用的初始任务列表" });
-                  await deps.sendText?.(`编排 ${runId} 拆分失败：模型没有返回可用的任务列表。`);
+                  await deliverReport(`编排 ${runId} 拆分失败：模型没有返回可用的任务列表。`, "failed");
                   return;
                 }
                 const run = await orchestrate(
@@ -458,11 +507,21 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
                       log(`${type} ${JSON.stringify(payload).slice(0, 200)}`);
                       deps.recordEvent?.(type, payload);
                     },
-                    runChild: async ({ prompt, thread: childThread }) =>
-                      deps.runChild({ prompt, thread: childThread, index: 1 }),
+                    runChild: async ({ prompt, thread: childThread, signal }) =>
+                      deps.runChild({ prompt, thread: childThread, index: 1, signal }),
                   },
-                  { parentThread: thread, maxSteps: 8, maxTasks: count, concurrency: 2 },
+                  {
+                    parentThread: targetThread,
+                    maxSteps: Number(body.maxSteps ?? 8),
+                    maxTasks: count,
+                    concurrency: Number(body.concurrency ?? 2),
+                    signal: runController.signal,
+                  },
                 );
+                if (runController.signal.aborted) {
+                  orchestrationRecords.finish(runId, "stopped", { error: "用户要求停止" });
+                  return;
+                }
                 const digest = [
                   `目标：${goal}`,
                   "",
@@ -471,12 +530,19 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
                 ].join("\n");
                 orchestrationRecords.finish(runId, "done", { summary: digest });
                 deps.recordEvent?.("orchestration_done", { runId, done: run.summary.done, total: run.summary.total });
-                await deps.sendText?.(digest);
+                await deliverReport(digest, "done");
               } catch (error) {
+                if (runController.signal.aborted) {
+                  orchestrationRecords.finish(runId, "stopped", { error: "用户要求停止" });
+                  return;
+                }
                 const message = error instanceof Error ? error.message : String(error);
                 orchestrationRecords.finish(runId, "failed", { error: message });
                 deps.recordEvent?.("orchestration_failed", { runId, error: message.slice(0, 200) });
-                await deps.sendText?.(`编排 ${runId} 失败：${message.slice(0, 200)}`);
+                await deliverReport(`编排 ${runId} 失败：${message.slice(0, 200)}`, "failed");
+              } finally {
+                if (activeRun?.id === runId) activeRun = null;
+                runningSince = null;
               }
             })();
             log(`orchestrate dispatched ${runId} count=${count}`);
@@ -547,7 +613,36 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
           sender = sendText;
           fileSender = sendFile ?? null;
         },
-        close: () => new Promise<void>((done) => server.close(() => done())),
+        abortOrchestration: (thread) => {
+          if (!activeRun) return false;
+          if (thread && activeRun.thread !== thread) return false;
+          const target = activeRun;
+          activeRun = null;
+          runningSince = null;
+          orchestrationRecords.finish(target.id, "stopped", { error: "用户要求停止" });
+          target.controller.abort(new Error("用户要求停止"));
+          return true;
+        },
+        close: () =>
+          new Promise<void>((done) =>
+            server.close(() => {
+              if (ownsOutbound) {
+                try {
+                  outbound.close();
+                } catch {
+                  /* already closed */
+                }
+              }
+              if (ownsOrchestrations) {
+                try {
+                  orchestrationRecords.close();
+                } catch {
+                  /* already closed */
+                }
+              }
+              done();
+            }),
+          ),
       });
     });
   });

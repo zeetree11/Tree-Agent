@@ -161,6 +161,10 @@ export class ReminderStore {
       .get(thread, text.trim(), dueAt.toISOString()) as Record<string, unknown> | undefined;
     return row ? toRow(row) : null;
   }
+
+  close(): void {
+    this.db.close();
+  }
 }
 
 function toRow(row: Record<string, unknown>): ReminderRow {

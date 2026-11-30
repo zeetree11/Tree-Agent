@@ -102,10 +102,20 @@ export function validateMcpServer(
     return { ok: false, reason: "args 必须是字符串数组" };
   }
   if (args.join(" ").length > 1_000) return { ok: false, reason: "args 过长（上限 1000 字符）" };
+  const INLINE_EXEC_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c"]);
   for (const arg of args) {
+    if (INLINE_EXEC_FLAGS.has(arg) || /^--eval=|^--print=/.test(arg)) {
+      return { ok: false, reason: `参数里不允许内联执行标记：${arg}` };
+    }
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(arg)) {
+      return { ok: false, reason: `参数里不允许路径穿越（..）：${arg}` };
+    }
     // Absolute paths outside the workspace would let a server read the whole container.
-    if (arg.startsWith("/") && !arg.startsWith("/workspace")) {
-      return { ok: false, reason: `参数里出现工作区外的绝对路径：${arg}` };
+    if (arg.startsWith("/")) {
+      const resolved = path.posix.resolve(arg);
+      if (resolved !== "/workspace" && !resolved.startsWith("/workspace/")) {
+        return { ok: false, reason: `参数里出现工作区外的绝对路径：${arg}` };
+      }
     }
   }
 
@@ -380,6 +390,10 @@ export class ProposalStore {
   history(limit = 20): ProposalRow[] {
     const rows = this.db.prepare("SELECT * FROM proposals ORDER BY id DESC LIMIT ?").all(limit) as Array<Record<string, unknown>>;
     return rows.map(toRow);
+  }
+
+  close(): void {
+    this.db.close();
   }
 }
 

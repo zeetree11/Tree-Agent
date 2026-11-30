@@ -191,6 +191,10 @@ export class ApprovalStore {
       .all(now.toISOString()) as Record<string, unknown>[];
     return rows.map(toRow);
   }
+
+  close(): void {
+    this.db.close();
+  }
 }
 
 function toRow(row: Record<string, unknown>): ApprovalRow {
