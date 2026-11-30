@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { NoteStore, type Note } from "./fanout.ts";
 import { FileLockStore } from "./file-lock.ts";
@@ -7,6 +8,7 @@ import { ProposalStore, describeMcpEntry } from "./proposal.ts";
 import { buildSplitPrompt, parseSubtasks, runWithLimit, type ChildSpec } from "./subagent.ts";
 import { buildSeedPrompt, orchestrate, parseSeeds } from "./orchestrate-run.ts";
 import { OrchestrationStore } from "./orchestrations.ts";
+import { OutboundLog, outboundKey } from "./outbound.ts";
 
 /**
  * Local control API.
@@ -47,6 +49,8 @@ export type ControlDeps = {
     list: (input: { limit?: number; category?: string }) => Array<Record<string, unknown>>;
     get: (id: number) => Record<string, unknown> | undefined;
   };
+  /** 出站幂等与发送记录；缺省时用默认库。 */
+  outbound?: OutboundLog;
   proposals?: ProposalStore;
   log?: (message: string) => void;
   /** Persist an orchestration event. Without this, a run leaves no trace after the console scrolls. */
@@ -92,6 +96,7 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
   // the flag never clears and every later call answers "already running" forever. A lease with a
   // hard expiry turns that permanent deadlock into a bounded wait.
   // 异步编排的记录表：派发即返回，完成后按 chatId 汇报；进程重启也能续报。
+  const outbound = deps.outbound ?? new OutboundLog(process.env.PI_RT_DB ?? "/data/runtime.db");
   const orchestrationRecords = new OrchestrationStore(process.env.PI_RT_DB ?? "/data/runtime.db");
   const MAX_RUN_MS = Number(process.env.PI_RT_ORCHESTRATE_MAX_MS ?? process.env.PI_RT_FANOUT_MAX_MS ?? 900_000);
   let runningSince: number | null = null;
@@ -106,6 +111,7 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
   let sendWindowThread = "";
   let sender: ((text: string) => Promise<void>) | null = null;
   let fileSender: ((path: string, caption?: string) => Promise<void>) | null = null;
+  let sessionChatId = "default";
   const IMAGE_EXT = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
   // `.svg` is intentionally a *file*, not an image: chats do not render it, and pretending it is
   // an image hides that. It still needs to be sendable — diagrams and plots are often SVG.
@@ -190,7 +196,15 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
               json(response, 413, { error: `文件过大（${size} 字节，上限 ${MAX_MEDIA_BYTES}）` });
               return;
             }
+            // 同一文件在同一会话的重复投递（重试、重连补发、双 worker 竞争）只允许一次
+            const fileHash = createHash("sha256").update(readFileSync(resolved)).digest("hex").slice(0, 32);
+            const fileKey = outboundKey({ chatId: sessionChatId, kind: "file", fileHash });
+            if (outbound.seenRecently(fileKey)) {
+              json(response, 200, { ok: true, kind: "file", duplicate: true, bytes: size, remaining: MAX_SENDS - sendCount });
+              return;
+            }
             await fileSender(resolved, body.caption ? String(body.caption) : undefined);
+            outbound.record({ key: fileKey, chatId: sessionChatId, kind: "file", preview: path.basename(resolved) });
             sendCount += 1;
             json(response, 200, { ok: true, kind: "file", bytes: size, remaining: MAX_SENDS - sendCount });
             return;
@@ -219,7 +233,14 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
             json(response, 429, { error: `本次任务最多主动发送 ${MAX_SENDS} 条，已用完` });
             return;
           }
+          // 文本同样去重：重试或重连补发不该让用户看到两遍同样的话
+          const textKey = outboundKey({ chatId: sessionChatId, kind: "text", text });
+          if (outbound.seenRecently(textKey)) {
+            json(response, 200, { ok: true, kind: "text", duplicate: true, remaining: MAX_SENDS - sendCount });
+            return;
+          }
           await sender(text);
+          outbound.record({ key: textKey, chatId: sessionChatId, kind: "text", preview: text });
           sendCount += 1;
           json(response, 200, { ok: true, remaining: MAX_SENDS - sendCount });
           return;
@@ -520,6 +541,7 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
       resolve({
         port: actual,
         setSession: (thread, sendText, sendFile) => {
+          sessionChatId = thread;
           sendWindowThread = thread;
           sendCount = 0;
           sender = sendText;

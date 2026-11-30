@@ -1,5 +1,6 @@
 import path from "node:path";
 import { routeTools } from "./tool-router.ts";
+import { OutboundLog, formatRecentOutbound } from "./outbound.ts";
 import { PiRpc } from "./rpc.ts";
 import type { RpcRecord } from "./rpc.ts";
 import type { Store, TaskRow } from "./db.ts";
@@ -122,6 +123,12 @@ function previewValue(value: unknown, max = 500): string | undefined {
  * user message is recorded once (not once per attempt) so the conversation history and the
  * memory evidence do not multiply.
  */
+let outboundLog: OutboundLog | null = null;
+function getOutboundLog(): OutboundLog {
+  if (!outboundLog) outboundLog = new OutboundLog(process.env.PI_RT_DB ?? "/data/runtime.db");
+  return outboundLog;
+}
+
 export async function runTask(
   store: Store,
   cfg: RuntimeConfig,
@@ -156,6 +163,11 @@ export async function runTask(
     const injected = memory && cfg.memoryEnabled
       ? memory.contextBlock(cfg.memoryBudgetChars, task.thread)
       : { text: "", ids: [] };
+    // 让模型知道自己最近发过什么：否则被问"你发了吗"时它只能猜，然后断言"我没发"。
+    try {
+      const recent = formatRecentOutbound(getOutboundLog().recent(3, 180));
+      if (recent) injected.text = [injected.text, recent].filter(Boolean).join("\n\n");
+    } catch { /* 记录不可用时不影响主流程 */ }
     // Preference precedence and collision resolution are injected as their own small block: the
     // whole point is that they must arrive *before* the model decides, with the winner named, so
     // two contradictory memories cannot be silently averaged by the model.

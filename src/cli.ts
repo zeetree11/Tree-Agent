@@ -1105,6 +1105,11 @@ async function cmdServe(args: string[]): Promise<number> {
   };
   const stopIndexLoop = await startIndexLoop().catch(() => () => {});
 
+  // 开机排一次队：上次进程死掉时留下的 queued 任务，否则会永远躺着。
+  setTimeout(() => {
+    void drainQueue().catch((error) => dim(`[队列] 排水失败：${(error as Error).message}`));
+  }, 3_000);
+
   // 重启后处理孤儿编排：它们不会自己完成，留着 running 会让人以为还在跑。
   try {
     const stale = new OrchestrationStore(DB_PATH).unfinished();
@@ -1119,6 +1124,8 @@ async function cmdServe(args: string[]): Promise<number> {
 
   // One handler for every transport: identity → event → run → reply → maybe distil.
   const interrupts = new InterruptRegistry();
+
+  let draining = false;
 
   const handler = async (
     message: Incoming,
@@ -1311,6 +1318,41 @@ async function cmdServe(args: string[]): Promise<number> {
       clearProgress();
       interrupts.finish(result.thread);
       busy.delete(result.thread);
+      // 本次结束后检查积压：重启/reap 留下的 queued 任务必须有人接，否则永远不执行。
+      void drainQueue();
+    }
+  };
+
+  /**
+   * Drain whatever is sitting in `queued`.
+   *
+   * The bug this exists for: `reapStale()` requeues tasks that were mid-flight when the process
+   * died, but nothing ever claimed them — `claimNext()` had zero callers, so every deploy left a
+   * batch of messages that were accepted and never answered.
+   */
+  const drainQueue = async (): Promise<void> => {
+    if (draining) return;
+    draining = true;
+    try {
+      for (;;) {
+        const next = store.claimNext(busy);
+        if (!next) break;
+        busy.add(next.thread);
+        try {
+          console.log(`drain: 执行积压任务 ${next.id}`);
+          const reply = await runTask(store, cfg, next, { onStatus: dim }, memory);
+          store.finishTask(next.id, reply);
+          await send(next.thread, reply);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          store.failTask(next.id, reason);
+          await send(next.thread, `执行失败：${reason.slice(0, 300)}`).catch(() => {});
+        } finally {
+          busy.delete(next.thread);
+        }
+      }
+    } finally {
+      draining = false;
     }
   };
 
