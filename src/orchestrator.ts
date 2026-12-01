@@ -22,6 +22,61 @@
  */
 export type Role = "researcher" | "coder" | "writer" | "verifier" | "worker";
 
+/**
+ * Role-scoped tool allowlists for orchestrated sub-agents.
+ *
+ * Narrowing each role's tools lowers hallucination and stops a read-only researcher from mutating
+ * the workspace. None of the roles receive `orchestrate` or `propose_self_edit`; the sandbox mode
+ * (`--exclude-tools`) still overrides on top (e.g. `safe` mode still blocks `bash` for `coder`).
+ */
+export const ROLE_TOOLS: Record<Role, string[]> = {
+  researcher: [
+    "read",
+    "mcp__fetch__search",
+    "mcp__fetch__fetch",
+    "mcp__memory__memory_search",
+    "mcp__knowledge__knowledge_search",
+    "mcp__spawn__note_write",
+    "mcp__spawn__note_read",
+  ],
+  coder: [
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "mcp__spawn__note_write",
+    "mcp__spawn__note_read",
+    "mcp__spawn__lock_file",
+    "mcp__spawn__unlock_file",
+    "mcp__spawn__list_locks",
+  ],
+  verifier: [
+    "read",
+    "bash",
+    "mcp__spawn__note_write",
+    "mcp__spawn__note_read",
+  ],
+  writer: [
+    "read",
+    "write",
+    "mcp__spawn__note_write",
+    "mcp__spawn__note_read",
+  ],
+  worker: [
+    "read",
+    "write",
+    "edit",
+    "mcp__fetch__search",
+    "mcp__fetch__fetch",
+    "mcp__spawn__note_write",
+    "mcp__spawn__note_read",
+  ],
+};
+
+export function toolsForRole(role: Role): string[] {
+  return [...(ROLE_TOOLS[role] ?? ROLE_TOOLS.worker)];
+}
+
 export type Task = {
   id: string;
   title: string;

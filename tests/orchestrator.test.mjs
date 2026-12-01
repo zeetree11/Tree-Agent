@@ -1,4 +1,4 @@
-import { Orchestrator, route } from "../src/orchestrator.ts";
+import { Orchestrator, ROLE_TOOLS, route, toolsForRole } from "../src/orchestrator.ts";
 
 let pass = 0;
 let fail = 0;
@@ -105,6 +105,24 @@ const task = (id, deps = [], extra = {}) => ({ id, title: id, prompt: id, role: 
   const orchestrator = new Orchestrator([], {});
   check("empty is finished", orchestrator.finished() === true);
   check("empty reason is queue drained", orchestrator.stopReason() === "队列清空", orchestrator.stopReason());
+}
+
+// 9) role-scoped tools enforce least privilege and never expose orchestrate/self-edit
+{
+  const researcher = toolsForRole("researcher");
+  const verifier = toolsForRole("verifier");
+  const coder = toolsForRole("coder");
+  check("researcher is read-only (no write/edit/bash)", !researcher.includes("write") && !researcher.includes("edit") && !researcher.includes("bash"));
+  check("researcher has search and read", researcher.includes("read") && researcher.includes("mcp__fetch__search"));
+  check("verifier cannot write or edit", !verifier.includes("write") && !verifier.includes("edit") && verifier.includes("bash"));
+  check("coder has file locks and write/edit", coder.includes("write") && coder.includes("mcp__spawn__lock_file"));
+  for (const role of Object.keys(ROLE_TOOLS)) {
+    const tools = toolsForRole(role);
+    check(
+      `role ${role} never exposes orchestrate or self-edit`,
+      !tools.includes("mcp__spawn__orchestrate") && !tools.includes("mcp__spawn__propose_self_edit"),
+    );
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

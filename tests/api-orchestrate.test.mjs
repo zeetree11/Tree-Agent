@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { startControlServer } from "../src/api.ts";
@@ -72,14 +72,22 @@ const memory = new MemoryStore(dir, "Rick");
 let failNextChild = false;
 let releaseChild = null;
 let lastChildSignal = null;
+let synthMode = "off"; // "off" | "ok" | "fail"
+const seenRoles = [];
 const reports = [];
 
 const control = await startControlServer(
   {
     notes,
     dbPath,
+    workspace: dir,
     defaultThread: "orchestrate",
     onOrchestrationReport: (entry) => reports.push(entry),
+    synthesize: async ({ goal, prompt }) => {
+      if (synthMode === "fail") throw new Error("synth-down");
+      if (synthMode === "ok") return `【综合结论】针对「${goal}」已汇总完成（参考 ${prompt.length} 字）`;
+      return "";
+    },
     memory: {
       create: ({ key, content, category, importance, thread }) =>
         memory.apply({
@@ -96,8 +104,9 @@ const control = await startControlServer(
       list: () => [],
       get: () => undefined,
     },
-    runChild: async ({ index, prompt, signal }) => {
+    runChild: async ({ index, prompt, role, signal }) => {
       lastChildSignal = signal ?? null;
+      if (index > 0 && role) seenRoles.push(role);
       if (signal?.aborted) throw new Error("aborted");
       if (failNextChild) throw new Error("boom");
       if (index === 0) {
@@ -271,6 +280,41 @@ try {
   const claimed2 = taskStore.claimNext(new Set(), new Set());
   check("claimNext claims queued task once thread is no longer busy", claimed2?.id === tQueuedBusy, JSON.stringify(claimed2));
   taskStore.close();
+
+  // 6. 模型 Synthesizer + 文件黑板落盘（runs/<runId>/<id>.md + REPORT.md）+ 角色传递 + 汇总失败优雅降级
+  const synthDelivered = [];
+  synthMode = "ok";
+  control.setSession("feishu:oc_synth", async (text) => synthDelivered.push(text));
+  const resSynth = await fetch(`${baseUrl}/orchestrate`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ goal: "综合分析", count: 2 }),
+  });
+  const bodySynth = await resSynth.json();
+  for (let i = 0; i < 60 && synthDelivered.length === 0; i++) await sleep(25);
+  check("synthesized report delivered instead of raw digest", synthDelivered[0]?.includes("【综合结论】"), JSON.stringify(synthDelivered));
+  const reportFile = path.join(dir, "runs", bodySynth.runId, "REPORT.md");
+  const taskFileA = path.join(dir, "runs", bodySynth.runId, "a.md");
+  check("blackboard writes per-task artifact and REPORT.md", existsSync(taskFileA) && existsSync(reportFile));
+  check("REPORT.md contains synthesized summary", existsSync(reportFile) && readFileSync(reportFile, "utf8").includes("【综合结论】"));
+  check("roles forwarded to runChild", seenRoles.includes("researcher"), JSON.stringify(seenRoles));
+
+  // 等待租约释放后验证 synthesizer 抛错时降级回 digest
+  for (let i = 0; i < 40; i++) {
+    const h = await (await fetch(`${baseUrl}/health`)).json();
+    if (!h.running) break;
+    await sleep(20);
+  }
+  const fallbackDelivered = [];
+  synthMode = "fail";
+  control.setSession("feishu:oc_fallback", async (text) => fallbackDelivered.push(text));
+  await fetch(`${baseUrl}/orchestrate`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ goal: "降级验证", count: 2 }),
+  });
+  for (let i = 0; i < 60 && fallbackDelivered.length === 0; i++) await sleep(25);
+  check("synth failure gracefully falls back to digest", fallbackDelivered[0]?.includes("编排结果"), JSON.stringify(fallbackDelivered));
 } finally {
   await control.close();
   memory.close();

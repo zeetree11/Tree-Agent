@@ -1,12 +1,13 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFileSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { NoteStore, type Note } from "./fanout.ts";
 import { FileLockStore } from "./file-lock.ts";
 import { ProposalStore, describeMcpEntry } from "./proposal.ts";
 import { buildSplitPrompt, parseSubtasks, runWithLimit, type ChildSpec } from "./subagent.ts";
-import { buildSeedPrompt, orchestrate, parseSeeds } from "./orchestrate-run.ts";
+import { buildSeedPrompt, buildSynthPrompt, formatFallbackDigest, orchestrate, parseSeeds } from "./orchestrate-run.ts";
+import type { Role } from "./orchestrator.ts";
 import { OrchestrationStore } from "./orchestrations.ts";
 import { OutboundLog, outboundKey } from "./outbound.ts";
 import { DB_PATH } from "./config.ts";
@@ -29,7 +30,18 @@ import { DB_PATH } from "./config.ts";
  */
 export type ControlDeps = {
   /** Run one child task and return its text. Index 0 is reserved for the split step. */
-  runChild: (input: { prompt: string; thread: string; index: number; parentTaskId?: string; signal?: AbortSignal }) => Promise<string>;
+  runChild: (input: {
+    prompt: string;
+    thread: string;
+    index: number;
+    role?: Role;
+    parentTaskId?: string;
+    signal?: AbortSignal;
+  }) => Promise<string>;
+  /** Optional synthesizer turn to turn raw child results into a coherent user-facing report. */
+  synthesize?: (input: { goal: string; prompt: string; thread: string; signal?: AbortSignal }) => Promise<string>;
+  /** Workspace root where orchestration artifact blackboards (`runs/<runId>/`) are persisted. */
+  workspace?: string;
   notes: NoteStore;
   maxChildren?: number;
   concurrency?: number;
@@ -482,10 +494,12 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
               }
             };
             void (async () => {
+              const runThread = `${targetThread}#${runId}`;
+              const artifactDir = deps.workspace ? path.join(deps.workspace, "runs", runId) : undefined;
               try {
                 const seedsOut = await deps.runChild({
                   prompt: buildSeedPrompt(goal, count),
-                  thread: targetThread,
+                  thread: runThread,
                   index: 0,
                   signal: runController.signal,
                 });
@@ -495,6 +509,7 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
                 }
                 const seeds = parseSeeds(seedsOut, count);
                 if (seeds.length === 0) {
+                  log(`orchestrate ${runId} parseSeeds empty; raw=${String(seedsOut ?? "").replace(/\s+/g, " ").slice(0, 240)}`);
                   orchestrationRecords.finish(runId, "failed", { error: "拆分失败：模型没有返回可用的初始任务列表" });
                   await deliverReport(`编排 ${runId} 拆分失败：模型没有返回可用的任务列表。`, "failed");
                   return;
@@ -507,14 +522,16 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
                       log(`${type} ${JSON.stringify(payload).slice(0, 200)}`);
                       deps.recordEvent?.(type, payload);
                     },
-                    runChild: async ({ prompt, thread: childThread, signal }) =>
-                      deps.runChild({ prompt, thread: childThread, index: 1, signal }),
+                    runChild: async ({ prompt, thread: childThread, task, signal }) =>
+                      deps.runChild({ prompt, thread: childThread, index: 1, role: task.role, signal }),
                   },
                   {
-                    parentThread: targetThread,
+                    parentThread: runThread,
                     maxSteps: Number(body.maxSteps ?? 8),
-                    maxTasks: count,
+                    // 预留动态追补（followUps）额度，避免初始种子一进来就把 maxTasks 占满。
+                    maxTasks: Math.min(Math.max(count + 3, 4), 10),
                     concurrency: Number(body.concurrency ?? 2),
+                    artifactDir,
                     signal: runController.signal,
                   },
                 );
@@ -522,15 +539,42 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
                   orchestrationRecords.finish(runId, "stopped", { error: "用户要求停止" });
                   return;
                 }
-                const digest = [
-                  `目标：${goal}`,
-                  "",
-                  `### 编排结果（${run.summary.done}/${run.summary.total} 完成，${run.summary.steps} 步，停止原因：${run.summary.stop}）`,
-                  ...run.results.map((item) => `\n#### ${item.title}\n${item.output.slice(0, 1_200)}`),
-                ].join("\n");
-                orchestrationRecords.finish(runId, "done", { summary: digest });
-                deps.recordEvent?.("orchestration_done", { runId, done: run.summary.done, total: run.summary.total });
-                await deliverReport(digest, "done");
+                const fallbackDigest = formatFallbackDigest(goal, run);
+                let finalReport = fallbackDigest;
+                if (deps.synthesize && run.results.length > 0) {
+                  try {
+                    const synthOut = await deps.synthesize({
+                      goal,
+                      prompt: buildSynthPrompt(goal, run),
+                      thread: `${runThread}#synth`,
+                      signal: runController.signal,
+                    });
+                    if (synthOut.trim()) finalReport = synthOut.trim();
+                  } catch (synthError) {
+                    if (runController.signal.aborted) {
+                      orchestrationRecords.finish(runId, "stopped", { error: "用户要求停止" });
+                      return;
+                    }
+                    log(`orchestrate ${runId} synth failed, fallback to digest: ${synthError instanceof Error ? synthError.message : String(synthError)}`);
+                  }
+                }
+                if (artifactDir) {
+                  try {
+                    mkdirSync(artifactDir, { recursive: true });
+                    writeFileSync(path.join(artifactDir, "REPORT.md"), `${finalReport}\n`, "utf8");
+                  } catch {
+                    /* artifact write is best-effort */
+                  }
+                }
+                orchestrationRecords.finish(runId, "done", { summary: finalReport });
+                deps.recordEvent?.("orchestration_done", {
+                  runId,
+                  done: run.summary.done,
+                  total: run.summary.total,
+                  synthesized: finalReport !== fallbackDigest,
+                  artifactDir: artifactDir ?? null,
+                });
+                await deliverReport(finalReport, "done");
               } catch (error) {
                 if (runController.signal.aborted) {
                   orchestrationRecords.finish(runId, "stopped", { error: "用户要求停止" });
@@ -565,8 +609,8 @@ export function startControlServer(deps: ControlDeps, port = Number(process.env.
                   log(`${type} ${JSON.stringify(payload).slice(0, 200)}`);
                   deps.recordEvent?.(type, payload);
                 },
-                runChild: async ({ prompt, thread: childThread }) =>
-                  deps.runChild({ prompt, thread: childThread, index: 1 }),
+                runChild: async ({ prompt, thread: childThread, task }) =>
+                  deps.runChild({ prompt, thread: childThread, index: 1, role: task.role }),
               },
               {
                 parentThread: thread,

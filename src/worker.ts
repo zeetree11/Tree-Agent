@@ -45,6 +45,15 @@ export type RunHooks = {
   signal?: AbortSignal;
   /** Sub-agent depth (>0 hides `orchestrate` and sets PI_RT_FANOUT_DEPTH in the child env). */
   fanoutDepth?: number;
+  /**
+   * Internal structured step (e.g. orchestration seed splitter): bypass persona/memory/history
+   * composition and disable tools so the model returns pure structured output.
+   */
+  rawMode?: boolean;
+  /** Explicit candidate tool allowlist (e.g. role-scoped sub-agent tools). Sandbox still applies. */
+  tools?: string[];
+  /** Optional provider/model override (e.g. cheaper/faster model tier for sub-agent workers). */
+  modelOverride?: { provider?: string; model?: string };
 };
 
 /** The user stopped the turn. Not retryable — a retry would ignore the stop. */
@@ -150,31 +159,34 @@ export async function runTask(
     }
 
     // Recorded once, outside the retry loop: a retry must not create a second user event.
-    if (hooks.recordUserEvent !== false) {
+    if (hooks.recordUserEvent !== false && !hooks.rawMode) {
       const userEventId = store.addConversationEvent(task.thread, cfg.ownerName, "user", task.prompt, task.id);
       hooks.onStatus?.(`event #${userEventId} recorded`);
     }
 
     // Memory is injected at run time, not at enqueue time: a queued task should see the
     // memory as it is when it actually runs, not as it was when it was created.
-    const injected = memory && cfg.memoryEnabled
-      ? memory.contextBlock(cfg.memoryBudgetChars, task.thread)
-      : { text: "", ids: [] };
+    const injected =
+      !hooks.rawMode && memory && cfg.memoryEnabled
+        ? memory.contextBlock(cfg.memoryBudgetChars, task.thread)
+        : { text: "", ids: [] };
     // 让模型知道自己最近发过什么：否则被问"你发了吗"时它只能猜，然后断言"我没发"。
-    try {
-      const outbound = new OutboundLog(process.env.PI_RT_DB ?? path.join(cfg.dataDir, "runtime.db"));
+    if (!hooks.rawMode) {
       try {
-        const recent = formatRecentOutbound(outbound.recent(3, 180));
-        if (recent) injected.text = [injected.text, recent].filter(Boolean).join("\n\n");
-      } finally {
-        outbound.close();
-      }
-    } catch { /* 记录不可用时不影响主流程 */ }
+        const outbound = new OutboundLog(process.env.PI_RT_DB ?? path.join(cfg.dataDir, "runtime.db"));
+        try {
+          const recent = formatRecentOutbound(outbound.recent(3, 180));
+          if (recent) injected.text = [injected.text, recent].filter(Boolean).join("\n\n");
+        } finally {
+          outbound.close();
+        }
+      } catch { /* 记录不可用时不影响主流程 */ }
+    }
     // Preference precedence and collision resolution are injected as their own small block: the
     // whole point is that they must arrive *before* the model decides, with the winner named, so
     // two contradictory memories cannot be silently averaged by the model.
     let precedenceText = "";
-    if (memory && cfg.memoryEnabled) {
+    if (!hooks.rawMode && memory && cfg.memoryEnabled) {
       try {
         const all = memory.list(undefined, true).filter((item) => item.category === "preference");
         const resolution = resolvePreferences(all);
@@ -229,32 +241,53 @@ async function runAttempt(
   precedenceText: string,
   attempt: number,
 ): Promise<string> {
-  // 工具路由：只把候选工具交给模型。PI_RT_TOOL_ROUTING=0 关闭，回到"全部工具"的旧行为。
+  // 模型分层：子任务可通过 hooks.modelOverride 使用更轻快的模型，规划与汇总保留主模型。
+  const effectiveCfg: RuntimeConfig = hooks.modelOverride
+    ? {
+        ...cfg,
+        provider: hooks.modelOverride.provider ?? cfg.provider,
+        model: hooks.modelOverride.model ?? cfg.model,
+      }
+    : cfg;
+
+  // 工具路由：优先使用角色显式白名单（hooks.tools），否则按请求词法路由。
   const routed =
-    process.env.PI_RT_TOOL_ROUTING === "0"
+    hooks.rawMode || hooks.tools || process.env.PI_RT_TOOL_ROUTING === "0"
       ? null
       : routeTools(task.prompt, { maxTools: Number(process.env.PI_RT_TOOL_MAX ?? 8) });
+  const baseTools = hooks.tools ?? routed?.tools;
   // 子 agent 绝不能再拿到 orchestrate，否则拆分器或子任务可能递归编排撞 409。
   const routedTools =
-    routed && (hooks.fanoutDepth ?? 0) > 0
-      ? routed.tools.filter((name) => name !== "mcp__spawn__orchestrate")
-      : routed?.tools;
+    baseTools && (hooks.fanoutDepth ?? 0) > 0
+      ? baseTools.filter((name) => name !== "mcp__spawn__orchestrate")
+      : baseTools;
 
   // pi 自带 codemode：让模型写一段脚本批量调工具，只把结果带回对话。
   // 默认关闭；PI_RT_CODEMODE=1 时叠加到候选集上（沙箱里能调的仍然是这批工具）。
   const withCodemode = (tools?: string[]) => {
+    if (hooks.rawMode) return undefined;
     if (process.env.PI_RT_CODEMODE !== "1") return tools;
     if (!tools) return ["codemode"];
     return tools.includes("codemode") ? tools : [...tools, "codemode"];
   };
 
-  const childEnv = piEnv(cfg);
+  const childEnv = piEnv(effectiveCfg);
   if ((hooks.fanoutDepth ?? 0) > 0) childEnv.PI_RT_FANOUT_DEPTH = String(hooks.fanoutDepth);
+
+  // rawMode（例如编排任务拆分）：禁用所有工具，避免模型自己去调工具而不输出 JSON。
+  const baseArgs = piArgs(effectiveCfg);
+  const rpcArgs = hooks.rawMode
+    ? [
+        ...baseArgs.filter((arg, i) => arg !== "--exclude-tools" && baseArgs[i - 1] !== "--exclude-tools"),
+        "--exclude-tools",
+        "read,bash,write,edit,mcp__*",
+      ]
+    : baseArgs;
 
   const rpc = new PiRpc({
     cliPath: PI_CLI,
     cwd: task.cwd,
-    args: piArgs(cfg),
+    args: rpcArgs,
     tools: withCodemode(routedTools),
     env: childEnv,
     commandTimeoutMs: 120_000,
@@ -428,7 +461,9 @@ async function runAttempt(
     const finalText = text.trim();
     memory?.markUsed(injected.ids);
     store.finishTask(task.id, finalText);
-    store.addConversationEvent(task.thread, "agent", "assistant", finalText, task.id);
+    if (!hooks.rawMode) {
+      store.addConversationEvent(task.thread, "agent", "assistant", finalText, task.id);
+    }
     store.endSpan(rootSpan, "ok", {
       chars: finalText.length,
       tokens: usage?.total ?? 0,
@@ -439,156 +474,160 @@ async function runAttempt(
 
   try {
     if (hooks.signal?.aborted) throw new RunAbortedError();
-    // History is read *after* the current message is stored (or skipped), so the window is
-    // strictly "everything before this message" — the current text is never duplicated.
-    const lastId = store.lastEventId(task.thread);
-    const context = buildConversationContext(
-      store.threadEventsBefore(task.thread, lastId, cfg.contextTurns * 6),
-      { turns: cfg.contextTurns, budgetChars: cfg.contextBudgetChars },
-    );
-    if (context.messages > 0) {
-      store.appendEvent(task.id, "context_injected", {
-        ids: context.ids,
-        messages: context.messages,
-        chars: context.chars,
-      });
-      hooks.onStatus?.(`context: 携带 ${context.messages} 条历史 / ${context.chars} 字符`);
-    }
+    let finalPrompt = task.prompt;
+    if (!hooks.rawMode) {
+      // History is read *after* the current message is stored (or skipped), so the window is
+      // strictly "everything before this message" — the current text is never duplicated.
+      const lastId = store.lastEventId(task.thread);
+      const context = buildConversationContext(
+        store.threadEventsBefore(task.thread, lastId, cfg.contextTurns * 6),
+        { turns: cfg.contextTurns, budgetChars: cfg.contextBudgetChars },
+      );
+      if (context.messages > 0) {
+        store.appendEvent(task.id, "context_injected", {
+          ids: context.ids,
+          messages: context.messages,
+          chars: context.chars,
+        });
+        hooks.onStatus?.(`context: 携带 ${context.messages} 条历史 / ${context.chars} 字符`);
+      }
 
-    // Compress the cold part of the thread before answering: everything between the summary
-    // cursor and the newest window is unreachable otherwise, and chat drifts past the window
-    // quickly. Done before the main run so the summary is available to this prompt.
-    const state = store.threadState(task.thread);
-    let summary = state.summary;
-    if (cfg.summaryEnabled) {
-      const windowStart = context.ids.length > 0 ? context.ids[0] : lastId;
-      const cold = store.threadEventsBetween(task.thread, state.summarizedUntil, windowStart, 80);
-      const coldChars = cold.reduce((total, event) => total + event.text.length, 0);
-      if (cold.length > 0 && coldChars >= cfg.summaryTriggerChars) {
-        hooks.onStatus?.(`summary: 压缩 ${cold.length} 条较旧事件 / ${coldChars} 字符`);
-        try {
-          const updated = await summarizeThread(cfg, state.summary, cold, cfg.summaryMaxChars, hooks.signal);
-          if (hooks.signal?.aborted) throw new RunAbortedError();
-          if (updated) {
-            const until = windowStart - 1;
-            store.saveThreadState(task.thread, updated, until);
-            store.appendEvent(task.id, "context_summarized", {
-              from: state.summarizedUntil,
-              to: until,
-              events: cold.length,
-              chars: updated.length,
-            });
-            summary = updated;
-            hooks.onStatus?.(`summary: 已更新到 #${until}（${updated.length} 字符）`);
+      // Compress the cold part of the thread before answering: everything between the summary
+      // cursor and the newest window is unreachable otherwise, and chat drifts past the window
+      // quickly. Done before the main run so the summary is available to this prompt.
+      const state = store.threadState(task.thread);
+      let summary = state.summary;
+      if (cfg.summaryEnabled) {
+        const windowStart = context.ids.length > 0 ? context.ids[0] : lastId;
+        const cold = store.threadEventsBetween(task.thread, state.summarizedUntil, windowStart, 80);
+        const coldChars = cold.reduce((total, event) => total + event.text.length, 0);
+        if (cold.length > 0 && coldChars >= cfg.summaryTriggerChars) {
+          hooks.onStatus?.(`summary: 压缩 ${cold.length} 条较旧事件 / ${coldChars} 字符`);
+          try {
+            const updated = await summarizeThread(cfg, state.summary, cold, cfg.summaryMaxChars, hooks.signal);
+            if (hooks.signal?.aborted) throw new RunAbortedError();
+            if (updated) {
+              const until = windowStart - 1;
+              store.saveThreadState(task.thread, updated, until);
+              store.appendEvent(task.id, "context_summarized", {
+                from: state.summarizedUntil,
+                to: until,
+                events: cold.length,
+                chars: updated.length,
+              });
+              summary = updated;
+              hooks.onStatus?.(`summary: 已更新到 #${until}（${updated.length} 字符）`);
+            }
+          } catch (error) {
+            // A stop during compression must not fall through into the main prompt.
+            if (hooks.signal?.aborted || error instanceof RunAbortedError) throw new RunAbortedError();
+            // A failed compression must not fail the answer: the cursor stays put and the
+            // next run retries with the same cold events.
+            hooks.onStatus?.(`summary failed: ${error instanceof Error ? error.message : String(error)}`);
           }
-        } catch (error) {
-          // A stop during compression must not fall through into the main prompt.
-          if (hooks.signal?.aborted || error instanceof RunAbortedError) throw new RunAbortedError();
-          // A failed compression must not fail the answer: the cursor stays put and the
-          // next run retries with the same cold events.
-          hooks.onStatus?.(`summary failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-    }
 
-    // Short state is newer than long-term memory, so on a key collision its value is the one
-    // the model should end up reading (it is placed first in the prompt).
-    let shortStateBlock: { text: string; keys: string[] } = { text: "", keys: [] };
-    {
-      const shortState = new ShortStateStore(cfg.dataDir);
+      // Short state is newer than long-term memory, so on a key collision its value is the one
+      // the model should end up reading (it is placed first in the prompt).
+      let shortStateBlock: { text: string; keys: string[] } = { text: "", keys: [] };
+      {
+        const shortState = new ShortStateStore(cfg.dataDir);
+        try {
+          shortStateBlock = shortState.contextBlock(300, task.thread);
+          if (shortStateBlock.text) {
+            store.appendEvent(task.id, "short_state_injected", {
+              keys: shortStateBlock.keys,
+              chars: shortStateBlock.text.length,
+            });
+            hooks.onStatus?.(`short state: ${shortStateBlock.keys.length} 条`);
+            shortState.markUsed(shortStateBlock.keys, task.thread);
+          }
+        } finally {
+          shortState.close();
+        }
+      }
+
+      // Order is the contract: persona → instructions → memory → short state → summary → window → current.
+      const segments: ComposeSegment[] = [];
+      // Who it is comes before what it was told: persona is the lens the rest is read through.
+      const personaPrompt = renderPersonaPrompt(cfg.dataDir);
+      if (personaPrompt) {
+        segments.push({ kind: "instructions", stability: "frozen", body: personaPrompt, meta: { role: "soul" } });
+      }
+      // Discipline right after voice: how it works must not be negotiable by how it sounds.
+      const contractsPrompt = renderContractsPrompt(cfg.dataDir);
+      if (contractsPrompt) {
+        segments.push({ kind: "instructions", stability: "frozen", body: contractsPrompt, meta: { role: "contracts" } });
+      }
+      segments.push({
+        kind: "instructions",
+        stability: "frozen",
+        title: "## 约定",
+        body: [
+          "需要跨轮记住的**临时**信息（端口、分支、待办链接、进度），在回复最后单独一行写：",
+          "<!--state: key=value; ttl=12h-->",
+          "不要用它记长期事实（那些交给记忆系统），也永远不要写入密码/密钥/token。",
+          "",
+          "要**在将来某个时刻主动提醒用户**时，在回复最后单独一行写：",
+          "<!--remind: 2026-10-27 15:00 | 提醒的内容-->",
+          "时间是用户的本地时间（东八区），也可以写 `30分钟`、`2小时`、`1天` 这样的相对时间。",
+          "用户要求提醒时直接答应并写上这条指令——你确实有这个能力，不要说做不到。",
+          "",
+          "要执行**有副作用且不可逆**的操作（删除、覆盖、推送、发消息给他人）之前，先征求同意：",
+          "<!--ask: 具体要执行的命令或动作-->",
+          "运行时会把它变成一条提问发给用户，用户回「同意」后再执行。不要在没有同意时就执行。",
+        ].join("\n"),
+      });
+      if (injected.text) segments.push({ kind: "memory", stability: "stable", body: injected.text, meta: { ids: injected.ids } });
+      // After memory, before volatile state: this block supersedes whatever memory said.
+      if (precedenceText) segments.push({ kind: "precedence", stability: "stable", body: precedenceText });
+      if (shortStateBlock.text) {
+        segments.push({ kind: "short_state", stability: "volatile", body: shortStateBlock.text, meta: { keys: shortStateBlock.keys } });
+      }
+      if (summary.trim()) {
+        segments.push({
+          kind: "summary",
+          stability: "stable",
+          title: "## 更早对话的摘要（已压缩，因果细节以最近对话为准）",
+          body: summary.trim(),
+        });
+      }
+      if (context.text) {
+        segments.push({
+          kind: "window",
+          stability: "volatile",
+          title: "## 最近对话（同一会话，按时间顺序）",
+          body: context.text,
+          meta: { ids: context.ids, messages: context.messages },
+        });
+      }
+      segments.push({ kind: "current", stability: "volatile", title: "## 当前消息", body: task.prompt });
+
+      // The ratio is learned from provider-reported usage, falling back to the default until
+      // there are enough samples to fit.
+      const calibration = new CalibrationStore(cfg.dataDir);
+      let charsPerToken = 3.5;
       try {
-        shortStateBlock = shortState.contextBlock(300, task.thread);
-        if (shortStateBlock.text) {
-          store.appendEvent(task.id, "short_state_injected", {
-            keys: shortStateBlock.keys,
-            chars: shortStateBlock.text.length,
-          });
-          hooks.onStatus?.(`short state: ${shortStateBlock.keys.length} 条`);
-          shortState.markUsed(shortStateBlock.keys, task.thread);
-        }
+        charsPerToken = calibration.charsPerToken();
       } finally {
-        shortState.close();
+        calibration.close();
+      }
+
+      const composeSpan = store.startSpan(task.id, "compose", "context", rootSpan);
+      const composed = compose(segments, {
+        budgetChars: cfg.contextBudgetChars,
+        charsPerToken,
+      });
+      finalPrompt = composed.prompt;
+      store.endSpan(composeSpan, "ok", { chars: finalPrompt.length, cacheable: composed.manifest.cacheableChars });
+      store.appendEvent(task.id, "context_plan", composed.manifest);
+      if (composed.manifest.conflicts.length > 0) {
+        store.appendEvent(task.id, "context_conflict", { conflicts: composed.manifest.conflicts });
+        hooks.onStatus?.(`context: ${composed.manifest.conflicts.length} 处冲突（以最近对话为准）`);
       }
     }
-
-    // Order is the contract: persona → instructions → memory → short state → summary → window → current.
-    const segments: ComposeSegment[] = [];
-    // Who it is comes before what it was told: persona is the lens the rest is read through.
-    const personaPrompt = renderPersonaPrompt(cfg.dataDir);
-    if (personaPrompt) {
-      segments.push({ kind: "instructions", stability: "frozen", body: personaPrompt, meta: { role: "soul" } });
-    }
-    // Discipline right after voice: how it works must not be negotiable by how it sounds.
-    const contractsPrompt = renderContractsPrompt(cfg.dataDir);
-    if (contractsPrompt) {
-      segments.push({ kind: "instructions", stability: "frozen", body: contractsPrompt, meta: { role: "contracts" } });
-    }
-    segments.push({
-      kind: "instructions",
-      stability: "frozen",
-      title: "## 约定",
-      body: [
-        "需要跨轮记住的**临时**信息（端口、分支、待办链接、进度），在回复最后单独一行写：",
-        "<!--state: key=value; ttl=12h-->",
-        "不要用它记长期事实（那些交给记忆系统），也永远不要写入密码/密钥/token。",
-        "",
-        "要**在将来某个时刻主动提醒用户**时，在回复最后单独一行写：",
-        "<!--remind: 2026-10-27 15:00 | 提醒的内容-->",
-        "时间是用户的本地时间（东八区），也可以写 `30分钟`、`2小时`、`1天` 这样的相对时间。",
-        "用户要求提醒时直接答应并写上这条指令——你确实有这个能力，不要说做不到。",
-        "",
-        "要执行**有副作用且不可逆**的操作（删除、覆盖、推送、发消息给他人）之前，先征求同意：",
-        "<!--ask: 具体要执行的命令或动作-->",
-        "运行时会把它变成一条提问发给用户，用户回「同意」后再执行。不要在没有同意时就执行。",
-      ].join("\n"),
-    });
-    if (injected.text) segments.push({ kind: "memory", stability: "stable", body: injected.text, meta: { ids: injected.ids } });
-    // After memory, before volatile state: this block supersedes whatever memory said.
-    if (precedenceText) segments.push({ kind: "precedence", stability: "stable", body: precedenceText });
-    if (shortStateBlock.text) {
-      segments.push({ kind: "short_state", stability: "volatile", body: shortStateBlock.text, meta: { keys: shortStateBlock.keys } });
-    }
-    if (summary.trim()) {
-      segments.push({
-        kind: "summary",
-        stability: "stable",
-        title: "## 更早对话的摘要（已压缩，因果细节以最近对话为准）",
-        body: summary.trim(),
-      });
-    }
-    if (context.text) {
-      segments.push({
-        kind: "window",
-        stability: "volatile",
-        title: "## 最近对话（同一会话，按时间顺序）",
-        body: context.text,
-        meta: { ids: context.ids, messages: context.messages },
-      });
-    }
-    segments.push({ kind: "current", stability: "volatile", title: "## 当前消息", body: task.prompt });
-
-    // The ratio is learned from provider-reported usage, falling back to the default until
-    // there are enough samples to fit.
-    const calibration = new CalibrationStore(cfg.dataDir);
-    let charsPerToken = 3.5;
-    try {
-      charsPerToken = calibration.charsPerToken();
-    } finally {
-      calibration.close();
-    }
-
-    const composeSpan = store.startSpan(task.id, "compose", "context", rootSpan);
-    const { prompt: finalPrompt, manifest } = compose(segments, {
-      budgetChars: cfg.contextBudgetChars,
-      charsPerToken,
-    });
     promptChars = finalPrompt.length;
-    store.endSpan(composeSpan, "ok", { chars: finalPrompt.length, cacheable: manifest.cacheableChars });
-    store.appendEvent(task.id, "context_plan", manifest);
-    if (manifest.conflicts.length > 0) {
-      store.appendEvent(task.id, "context_conflict", { conflicts: manifest.conflicts });
-      hooks.onStatus?.(`context: ${manifest.conflicts.length} 处冲突（以最近对话为准）`);
-    }
 
     // Parity harness for refactors: dump the exact prompt so two runs can be diffed byte-wise.
     if (process.env.PI_RT_PROMPT_DUMP) {
@@ -604,7 +643,7 @@ async function runAttempt(
     }
     hooks.onStatus?.(`pi pid=${(rpc as any).child?.pid ?? "?"} attempt=${attempt}`);
 
-    const modelSpan = store.startSpan(task.id, "model", String(cfg.model ?? "default"), rootSpan, { chars: finalPrompt.length });
+    const modelSpan = store.startSpan(task.id, "model", String(effectiveCfg.model ?? "default"), rootSpan, { chars: finalPrompt.length });
     await rpc.prompt(finalPrompt, cfg.maxMinutes * 60_000 + 5_000, hooks.signal);
     store.endSpan(modelSpan, "ok", { chars: promptChars, tokens: usage?.total ?? 0 });
 
@@ -645,7 +684,7 @@ async function runAttempt(
     hooks.signal?.removeEventListener("abort", onAbort);
     // Spend is recorded on failure too: a failed attempt still burned tokens.
     if (usage) {
-      store.recordUsage(task.id, cfg.model ?? "default", usage);
+      store.recordUsage(task.id, effectiveCfg.model ?? "default", usage);
       store.appendEvent(task.id, "usage", usage);
       if (promptChars > 0 && Number(usage.input ?? 0) > 0) {
         const calibration = new CalibrationStore(cfg.dataDir);

@@ -34,6 +34,7 @@ import { extractAttachments, softenMention } from "./attachments.ts";
 import { formatReport, runRecallBench } from "./bench.ts";
 import { startControlServer } from "./api.ts";
 import { OrchestrationStore } from "./orchestrations.ts";
+import { toolsForRole } from "./orchestrator.ts";
 import { DEFAULT_CONTRACTS_LIMIT, DEFAULT_SOUL_LIMIT, PERSONA_DIR, SOUL_FILE, contractsPath, contractsUsage, ensureStanding, personaUsage, readContracts, readSoul, soulPath, standingUsage, writeContracts, writeSoul } from "./persona.ts";
 import { CalibrationStore, charsPerTokenFrom, DEFAULT_CHARS_PER_TOKEN, MIN_SAMPLES } from "./calibration.ts";
 import { NOISE_TYPES } from "./event-log.ts";
@@ -215,7 +216,7 @@ async function runSpawned(
   const status = (message: string) => dim(message);
 
   const splitTask = store.createChildTask(buildSplitPrompt(prompt, count), cfg.workspace, thread, root, 0);
-  const splitOut = await runTask(store, cfg, store.getTask(splitTask)!, { onStatus: status }, memory, gate);
+  const splitOut = await runTask(store, cfg, store.getTask(splitTask)!, { onStatus: status, rawMode: true }, memory, gate);
   const specs = parseSubtasks(splitOut, count);
   if (specs.length === 0) {
     store.failTask(root, "拆分失败：模型没有返回可用的子任务 JSON");
@@ -1022,12 +1023,28 @@ async function cmdServe(args: string[]): Promise<number> {
   // Orchestration control API. The agent reaches it through the `orchestrate` MCP tool; the runtime stays the
   // only owner of the task queue. Children run on their own threads (`#subN`) so their context and
   // memory do not leak into the parent — the same isolation the CLI --spawn path uses.
+  const childModelOverride =
+    process.env.PI_RT_CHILD_MODEL || process.env.PI_RT_CHILD_PROVIDER
+      ? {
+          provider: process.env.PI_RT_CHILD_PROVIDER || undefined,
+          model: process.env.PI_RT_CHILD_MODEL || undefined,
+        }
+      : undefined;
+  const synthModelOverride =
+    process.env.PI_RT_SYNTH_MODEL || process.env.PI_RT_SYNTH_PROVIDER
+      ? {
+          provider: process.env.PI_RT_SYNTH_PROVIDER || undefined,
+          model: process.env.PI_RT_SYNTH_MODEL || undefined,
+        }
+      : undefined;
+
   const childGate = new Gate(3, 0);
   const control = await startControlServer({
     notes: new NoteStore(DATA_DIR),
     locks,
     proposals,
     dbPath: DB_PATH,
+    workspace: cfg.workspace,
     defaultThread: "orchestrate",
     log: (message) => dim(message),
     recordEvent: (type, payload) => store.appendEvent("", type, payload),
@@ -1066,11 +1083,54 @@ async function cmdServe(args: string[]): Promise<number> {
     onOrchestrationReport: ({ thread, text }) => {
       store.addConversationEvent(thread, "agent", "assistant", text, null);
     },
-    runChild: async ({ prompt, thread, index, signal }) => {
+    runChild: async ({ prompt, thread, index, role, signal }) => {
       const childThread = `${thread}#sub${index}`;
-      const childTask = store.createTask(prompt, cfg.workspace, childThread);
+      const isSplitter = index === 0;
+      const effectivePrompt = isSplitter
+        ? prompt
+        : [
+            `[子任务执行角色：${role ?? "worker"}] 请专注完成本子任务并给出清晰结论；如需追加一个确有必要的新后续任务（例如发现缺口需验证），可在结尾单行附带：`,
+            `<!--followup: {"id":"短英文id","title":"短标题","prompt":"自足的后续任务描述"}-->`,
+            "",
+            prompt,
+          ].join("\n");
+      const childTask = store.createTask(effectivePrompt, cfg.workspace, childThread);
       store.markRunning(childTask);
-      return runTask(store, cfg, store.getTask(childTask)!, { onStatus: dim, signal, fanoutDepth: 1 }, memory, childGate);
+      return runTask(
+        store,
+        cfg,
+        store.getTask(childTask)!,
+        {
+          onStatus: dim,
+          signal,
+          fanoutDepth: 1,
+          rawMode: isSplitter,
+          tools: isSplitter ? undefined : toolsForRole(role ?? "worker"),
+          modelOverride: isSplitter ? undefined : childModelOverride,
+        },
+        memory,
+        childGate,
+      );
+    },
+    synthesize: async ({ prompt, thread, signal }) => {
+      const synthTask = store.createTask(prompt, cfg.workspace, thread);
+      store.markRunning(synthTask);
+      return runTask(
+        store,
+        cfg,
+        store.getTask(synthTask)!,
+        {
+          onStatus: dim,
+          signal,
+          fanoutDepth: 1,
+          recordUserEvent: false,
+          // 汇总回合保留 read 工具，便于按需读取被截断的完整产物文件（Pass-by-Reference）
+          tools: ["read"],
+          modelOverride: synthModelOverride,
+        },
+        memory,
+        childGate,
+      );
     },
   });
   dim(`orchestrate API listening on 127.0.0.1:${control.port}`);
