@@ -29,6 +29,7 @@ import { attachmentNote, saveAttachment } from "./inbound.ts";
 import { InterruptRegistry, isStopCommand } from "./interrupt.ts";
 import { FeedbackStore, appendCases } from "./feedback.ts";
 import { captureComplaintIfAny, postProcessReply, resolvePendingApproval, resolvePendingProposal } from "./turn.ts";
+import { ProgressTracker } from "./progress.ts";
 import { discoverSkills, formatSkills } from "./skills.ts";
 import { extractAttachments, softenMention } from "./attachments.ts";
 import { formatReport, runRecallBench } from "./bench.ts";
@@ -1281,21 +1282,23 @@ async function cmdServe(args: string[]): Promise<number> {
     const taskId = store.createTask(message.text, cfg.workspace, result.thread);
     store.markRunning(taskId);
     const running = interrupts.start(result.thread, taskId);
-    // 进度播报由宿主负责，不指望模型记得说：长任务里"安静"比"啰嗦"更糟。
-    const progressTimers = [8_000, 30_000, 90_000].map((at, index) =>
-      setTimeout(() => {
-        const text = ["收到，开始处理…", "还在处理（约 30 秒）…", "这一步比较久（约 90 秒），还在跑…"][index];
-        void send(message.chatId, text).catch(() => {});
-      }, at),
-    );
-    const clearProgress = () => progressTimers.forEach((timer) => clearTimeout(timer));
+    // 长任务低打扰进度提示（默认 30s / 90s，结合真实工具活动，模型用过 send/orchestrate 时静默，PI_RT_PROGRESS_PINGS=0 可关）。
+    const progress = new ProgressTracker();
+    progress.start((text) => send(message.chatId, text));
+    const clearProgress = () => progress.stop();
     let reply: string;
     try {
       reply = await runTask(
         store,
         cfg,
         store.getTask(taskId)!,
-        { onStatus: dim, recordUserEvent: false, signal: running.controller.signal },
+        {
+          onStatus: dim,
+          onActivity: (activity) => progress.observe(activity),
+          onText: () => progress.observeText(),
+          recordUserEvent: false,
+          signal: running.controller.signal,
+        },
         memory,
       );
       const outcome = postProcessReply(
