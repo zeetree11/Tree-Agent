@@ -29,7 +29,7 @@ export type ToolMeta = {
 export const TOOL_REGISTRY: ToolMeta[] = [
   { name: "read", tags: ["读", "文件", "看", "内容", "查看", "打开", "代码"], always: true },
   { name: "bash", tags: ["运行", "命令", "脚本", "安装", "编译", "测试", "curl", "git"], always: true },
-  { name: "write", tags: ["写", "保存", "生成", "创建", "文件", "输出"] },
+  { name: "write", tags: ["写", "保存", "生成", "创建", "文件", "输出", "导出", "markdown", "md"] },
   { name: "edit", tags: ["改", "修改", "替换", "修", "编辑", "补丁"] },
   { name: "mcp__fetch__fetch", tags: ["网页", "链接", "url", "抓取", "文章", "文档"], always: true },
   { name: "mcp__fetch__search", tags: ["搜索", "查一下", "搜一下", "最新", "新闻", "资料", "调研"], always: true },
@@ -44,7 +44,8 @@ export const TOOL_REGISTRY: ToolMeta[] = [
   { name: "mcp__spawn__lock_file", tags: ["锁", "并发", "同时改", "冲突"] },
   { name: "mcp__spawn__unlock_file", tags: ["解锁", "释放锁"] },
   { name: "mcp__spawn__list_locks", tags: ["锁", "谁在改"] },
-  { name: "mcp__spawn__send", tags: ["进度", "发给我", "发我", "图片", "一张图", "截图", "文件", "播报"] },
+  // 主动发文件/图片/进度是 IM 助理的基础能力；如果靠关键词触发，"发过来 / 发送给我 / 传一下" 都会漏掉。
+  { name: "mcp__spawn__send", tags: ["进度", "发给我", "发我", "发送", "发过来", "传给我", "附件", "图片", "一张图", "截图", "文件", "播报"], always: true },
   { name: "mcp__spawn__propose_self_edit", tags: ["改自己", "人格", "加工具", "mcp"], risk: "high" },
 ];
 

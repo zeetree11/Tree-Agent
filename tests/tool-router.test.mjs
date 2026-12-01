@@ -32,6 +32,9 @@ const CASES = [
   { text: "分头调研三个方向，再汇总", expect: "mcp__spawn__orchestrate" },
   { text: "抓一下这个链接 https://example.com", expect: "mcp__fetch__fetch" },
   { text: "把结果发我一张图", expect: "mcp__spawn__send" },
+  { text: "为什么你没发过来？", expect: "mcp__spawn__send" },
+  { text: "你没发送给我", expect: "mcp__spawn__send" },
+  { text: "提取成markdown", expect: "write" },
   { text: "在知识库里查一下部署手册", expect: "mcp__knowledge__knowledge_search" },
   { text: "知识库里有哪些文档", expect: "mcp__knowledge__knowledge_list" },
   { text: "把这份规范导入知识库", expect: "mcp__knowledge__knowledge_add" },
@@ -46,7 +49,7 @@ for (const item of CASES) {
 // 常驻工具永远在（少了它们，普通任务直接失去手脚）
 {
   const routed = routeTools("今天天气不错");
-  for (const tool of ["read", "bash", "mcp__fetch__search", "mcp__memory__memory_search"]) {
+  for (const tool of ["read", "bash", "mcp__fetch__search", "mcp__memory__memory_search", "mcp__spawn__send"]) {
     check(`常驻保留 ${tool}`, routed.tools.includes(tool));
   }
 }
