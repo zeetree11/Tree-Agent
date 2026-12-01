@@ -675,7 +675,140 @@ export class MemoryStore {
     const result = this.db
       .prepare("UPDATE memories SET status = 'invalidated', note = ?, updated_at = ? WHERE id = ? AND status != 'invalidated'")
       .run(note, new Date().toISOString(), id);
-    return Number(result.changes) > 0;
+    if (Number(result.changes) > 0) {
+      this.dump();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 离线巩固（Dream）：把多条同主体、语义重复的活跃记忆合并到保留行，其余标为 superseded。
+   * 绝不物理删除，保留 superseded_by 链路；若正文有改动则清空 embedding 等待向量回填。
+   */
+  consolidateMerge(
+    keepId: number,
+    dropIds: number[],
+    content: string,
+    importance: number | undefined,
+    note: string,
+  ): boolean {
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+    if (detectSecret(trimmed).sensitive) return false;
+
+    const uniqueDrops = [...new Set(dropIds)].filter((id) => id !== keepId);
+    if (uniqueDrops.length === 0) return false;
+
+    const ts = now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const keep = this.db.prepare("SELECT * FROM memories WHERE id = ? AND status = 'active'").get(keepId) as MemoryRow | undefined;
+      if (!keep) {
+        this.db.exec("ROLLBACK");
+        return false;
+      }
+
+      for (const dropId of uniqueDrops) {
+        const row = this.db.prepare("SELECT * FROM memories WHERE id = ? AND status = 'active'").get(dropId) as MemoryRow | undefined;
+        if (!row || row.subject !== keep.subject) {
+          this.db.exec("ROLLBACK");
+          return false;
+        }
+      }
+
+      const nextImportance =
+        typeof importance === "number" && Number.isFinite(importance)
+          ? Math.max(1, Math.min(5, Math.round(importance)))
+          : keep.importance;
+      const contentChanged = trimmed !== keep.content;
+      if (contentChanged) {
+        this.db
+          .prepare(
+            "UPDATE memories SET content = ?, importance = ?, note = ?, embedding = NULL, embedding_model = NULL, updated_at = ? WHERE id = ?",
+          )
+          .run(trimmed, nextImportance, note, ts, keepId);
+      } else {
+        this.db
+          .prepare("UPDATE memories SET importance = ?, note = ?, updated_at = ? WHERE id = ?")
+          .run(nextImportance, note, ts, keepId);
+      }
+
+      const dropStmt = this.db.prepare(
+        "UPDATE memories SET status = 'superseded', superseded_by = ?, note = ?, updated_at = ? WHERE id = ?",
+      );
+      for (const dropId of uniqueDrops) {
+        dropStmt.run(keepId, note, ts, dropId);
+      }
+
+      this.db.exec("COMMIT");
+      this.dump();
+      return true;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * 离线巩固（Dream）：改写单条活跃记忆（如相对时间转绝对日期、精简表述）。
+   * 正文变化时清空 embedding 以便重新向量化，并拒绝任何疑似凭据的内容。
+   */
+  rewrite(id: number, content: string, note: string, importance?: number): boolean {
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+    if (detectSecret(trimmed).sensitive) return false;
+
+    const existing = this.byId(id);
+    if (!existing || existing.status !== "active") return false;
+
+    const nextImportance =
+      typeof importance === "number" && Number.isFinite(importance)
+        ? Math.max(1, Math.min(5, Math.round(importance)))
+        : existing.importance;
+    const ts = now();
+    const contentChanged = trimmed !== existing.content;
+
+    const result = contentChanged
+      ? this.db
+          .prepare(
+            "UPDATE memories SET content = ?, importance = ?, note = ?, embedding = NULL, embedding_model = NULL, updated_at = ? WHERE id = ? AND status = 'active'",
+          )
+          .run(trimmed, nextImportance, note, ts, id)
+      : this.db
+          .prepare("UPDATE memories SET importance = ?, note = ?, updated_at = ? WHERE id = ? AND status = 'active'")
+          .run(nextImportance, note, ts, id);
+
+    if (Number(result.changes) > 0) {
+      this.dump();
+      return true;
+    }
+    return false;
+  }
+
+  /** 离线巩固（Dream）：调整活跃记忆的重要度（冷记忆衰减 / 高频记忆提权）并记录原因。 */
+  reweight(id: number, importance: number, note: string): boolean {
+    const clamped = Math.max(1, Math.min(5, Math.round(importance)));
+    const result = this.db
+      .prepare("UPDATE memories SET importance = ?, note = ?, updated_at = ? WHERE id = ? AND status = 'active'")
+      .run(clamped, note, now(), id);
+    if (Number(result.changes) > 0) {
+      this.dump();
+      return true;
+    }
+    return false;
+  }
+
+  /** 自某时间点以来新增或更新的活跃/争议记忆条数，用于 AutoDream 双阈值触发判断。 */
+  updatedSince(isoTimestamp: string | null): number {
+    const row = isoTimestamp
+      ? (this.db
+          .prepare("SELECT COUNT(*) n FROM memories WHERE status IN ('active', 'contested') AND updated_at > ?")
+          .get(isoTimestamp) as { n: number })
+      : (this.db
+          .prepare("SELECT COUNT(*) n FROM memories WHERE status IN ('active', 'contested')")
+          .get() as { n: number });
+    return Number(row?.n ?? 0);
   }
 
   list(category?: MemoryCategory, includeInactive = false): MemoryRow[] {

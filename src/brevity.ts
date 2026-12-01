@@ -41,6 +41,7 @@ const EXPAND_HINTS = [
 
 export function wantsDetail(userText: string): boolean {
   const text = userText ?? "";
+  if (/^\/dream\b/i.test(text.trim())) return true;
   return EXPAND_HINTS.some((hint) => text.includes(hint));
 }
 

@@ -10,6 +10,7 @@ import { MemoryStore } from "./memory.ts";
 import type { MemoryCategory } from "./memory.ts";
 import { distillBatch } from "./distill.ts";
 import type { DistillResult } from "./distill.ts";
+import { DreamStore, dreamConfigFromEnv, formatDreamHistory, formatDreamReport, isDreamCommand, runDream, shouldDream } from "./dream.ts";
 import { runEval } from "./eval.ts";
 import { runContextEval } from "./eval-context.ts";
 import { PiRpc } from "./rpc.ts";
@@ -98,6 +99,7 @@ short state (临时状态，按 key 命中，带 TTL):
   node src/cli.ts resolve <key> <keep-id>    adjudicate a contested slot
   node src/cli.ts forget <id>
   node src/cli.ts distill [--thread t] [--limit n]
+  node src/cli.ts dream [--dry-run] [--history [n]]   离线记忆巩固（去重/归一化/过期清理/降权）
   node src/cli.ts stats                      task + memory counters
   node src/cli.ts eval [--keep] [--only id] [--repeat N]  memory-extraction benchmark
 
@@ -821,6 +823,53 @@ async function cmdDistill(args: string[]): Promise<number> {
   }
 }
 
+async function cmdDream(args: string[]): Promise<number> {
+  const dryRun = args.includes("--dry-run") || args.includes("preview");
+  const showHistory = args.includes("--history") || args[0] === "history" || args[0] === "status";
+  const cfg = loadConfig();
+  const memory = openMemory();
+  const dreamStore = new DreamStore(DATA_DIR);
+  const feedback = new FeedbackStore(DATA_DIR);
+  const shortState = new ShortStateStore(DATA_DIR);
+
+  try {
+    if (showHistory) {
+      const limitRaw = flagValue(args, "--history") ?? (args[0] === "history" ? args[1] : undefined);
+      const limit = Math.max(1, Number(limitRaw ?? 10) || 10);
+      const last = dreamStore.lastSuccess();
+      const lastRunAt = last?.finishedAt ?? last?.startedAt ?? null;
+      const gate = shouldDream({
+        config: dreamConfigFromEnv(),
+        lastRunAt,
+        activeCount: memory.active().length + memory.contested().length,
+        newCount: memory.updatedSince(lastRunAt),
+        busyCount: 0,
+      });
+      console.log(formatDreamHistory(dreamStore.recent(limit), gate));
+      return 0;
+    }
+
+    const result = await runDream(
+      {
+        memory,
+        dreamStore,
+        cfg,
+        feedbackDrafts: () => feedback.drafts(),
+        shortStates: () => shortState.list("global", 50),
+        onStatus: dim,
+      },
+      { trigger: "cli", dryRun },
+    );
+    console.log(formatDreamReport(result));
+    return result.status === "failed" ? 1 : 0;
+  } finally {
+    shortState.close();
+    feedback.close();
+    dreamStore.close();
+    memory.close();
+  }
+}
+
 async function cmdEvalContext(args: string[]): Promise<number> {
   const only = flagValue(args, "--only");
   const casesPath = flagValue(args, "--cases");
@@ -1020,6 +1069,7 @@ async function cmdServe(args: string[]): Promise<number> {
   const proposals = new ProposalStore(DATA_DIR);
   const feedback = new FeedbackStore(DATA_DIR);
   const locks = new FileLockStore(DATA_DIR);
+  const dreamStore = new DreamStore(DATA_DIR);
 
   // Orchestration control API. The agent reaches it through the `orchestrate` MCP tool; the runtime stays the
   // only owner of the task queue. Children run on their own threads (`#subN`) so their context and
@@ -1213,6 +1263,54 @@ async function cmdServe(args: string[]): Promise<number> {
       const stopped = stoppedTask || stoppedOrch;
       store.appendEvent("", "task_interrupt", { thread, stopped, stoppedTask, stoppedOrch, text: message.text });
       await send(message.chatId, stopped ? "好，停了。" : "现在没有在跑的任务。");
+      return;
+    }
+
+    // Manual offline memory consolidation: `/dream`, `/dream 预览`, `/dream status`.
+    // Handled before ingest so control commands never pollute conversation_events.
+    const dreamCmd = isDreamCommand(message.text);
+    if (dreamCmd && (message.chatType === "dm" || shouldAnswer(message, { noMentionGroups, wakeWords }))) {
+      if (dreamCmd.kind === "status") {
+        const last = dreamStore.lastSuccess();
+        const lastRunAt = last?.finishedAt ?? last?.startedAt ?? null;
+        const gate = shouldDream({
+          config: dreamConfigFromEnv(),
+          lastRunAt,
+          activeCount: memory.active().length + memory.contested().length,
+          newCount: memory.updatedSince(lastRunAt),
+          busyCount: busy.size,
+        });
+        await send(message.chatId, formatDreamHistory(dreamStore.recent(5), gate));
+        return;
+      }
+      await send(
+        message.chatId,
+        dreamCmd.dryRun
+          ? "收到，开始后台预览记忆整理（不会修改数据库），稍后发你结果。"
+          : "收到，开始后台做梦整理记忆，完成后把结果发给你。",
+      );
+      void (async () => {
+        const shortState = new ShortStateStore(DATA_DIR);
+        try {
+          const result = await runDream(
+            {
+              memory,
+              dreamStore,
+              cfg,
+              feedbackDrafts: () => feedback.drafts(),
+              shortStates: () => shortState.list("global", 50),
+              onStatus: dim,
+            },
+            { trigger: "manual", dryRun: dreamCmd.dryRun },
+          );
+          await send(message.chatId, formatDreamReport(result));
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          await send(message.chatId, `Dream 执行异常：${msg.slice(0, 300)}`).catch(() => {});
+        } finally {
+          shortState.close();
+        }
+      })();
       return;
     }
 
@@ -1454,6 +1552,48 @@ async function cmdServe(args: string[]): Promise<number> {
             }
 
             if (parts.length > 0) dim(`[maintenance] ${parts.join("，")}`);
+
+            // AutoDream: periodic global memory consolidation when idle & thresholds are met.
+            // Cross-process mutex lives in DreamStore.tryStart, so Feishu + QQ sharing runtime.db
+            // will never run duplicate consolidations simultaneously.
+            const dreamCfg = dreamConfigFromEnv();
+            const lastDream = dreamStore.lastSuccess();
+            const lastDreamAt = lastDream?.finishedAt ?? lastDream?.startedAt ?? null;
+            const gate = shouldDream({
+              config: dreamCfg,
+              lastRunAt: lastDreamAt,
+              activeCount: memory.active().length + memory.contested().length,
+              newCount: memory.updatedSince(lastDreamAt),
+              busyCount: busy.size,
+            });
+            if (gate.due) {
+              dim(`[dream] 自动触发：${gate.reason}`);
+              void (async () => {
+                const shortState = new ShortStateStore(DATA_DIR);
+                try {
+                  const res = await runDream(
+                    {
+                      memory,
+                      dreamStore,
+                      cfg,
+                      feedbackDrafts: () => feedback.drafts(),
+                      shortStates: () => shortState.list("global", 50),
+                      onStatus: dim,
+                    },
+                    { trigger: "auto", dryRun: false, config: dreamCfg },
+                  );
+                  if (res.status === "ok") {
+                    dim(`[dream #${res.runId}] 完成（变动 ${res.applied.length} 条，拦截 ${res.rejected.length} 条）：${res.summary}`);
+                  } else if (res.status === "failed") {
+                    dim(`[dream #${res.runId ?? "-"}] 失败：${res.error ?? res.summary}`);
+                  }
+                } catch (error) {
+                  dim(`[dream] 异常：${error instanceof Error ? error.message : String(error)}`);
+                } finally {
+                  shortState.close();
+                }
+              })();
+            }
           })
           .catch((error) => dim(`[maintenance] ${error instanceof Error ? error.message : String(error)}`));
       }, maintenanceMinutes * 60_000)
@@ -1743,6 +1883,7 @@ async function cmdServe(args: string[]): Promise<number> {
     if (maintenanceTimer) clearInterval(maintenanceTimer);
     stopIndexLoop();
     await control.close().catch(() => {});
+    dreamStore.close();
     locks.close();
     feedback.close();
     proposals.close();
@@ -2212,6 +2353,8 @@ async function main(): Promise<number> {
       return cmdForget(rest);
     case "distill":
       return cmdDistill(rest);
+    case "dream":
+      return cmdDream(rest);
     case "stats":
       return cmdStats();
     case "eval":
