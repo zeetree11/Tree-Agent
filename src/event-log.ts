@@ -1,3 +1,5 @@
+import { extractArgs } from "./loop-guard.ts";
+
 /**
  * Which RPC records are worth persisting.
  *
@@ -48,11 +50,14 @@ export function truncatePayload(value: unknown, maxChars = DEFAULT_MAX_PAYLOAD):
 
 function compact(type: string, record: Record<string, any>, maxChars: number): unknown {
   if (type.startsWith("tool_execution")) {
+    const rawArgs = extractArgs(record);
+    const args = rawArgs !== undefined ? truncatePayload(rawArgs, Math.min(maxChars, 600)) : undefined;
     return truncatePayload(
       {
         type,
         toolName: record.toolName ?? record.name ?? null,
         toolCallId: record.toolCallId ?? record.id ?? null,
+        ...(args !== undefined ? { args } : {}),
         isError: record.isError ?? record.error ? true : record.isError,
         output: record.result ?? record.output ?? record.error ?? null,
       },

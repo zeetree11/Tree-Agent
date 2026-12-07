@@ -13,7 +13,7 @@ import { CalibrationStore } from "./calibration.ts";
 import { persistRecord } from "./event-log.ts";
 import { extractStateDirectives } from "./state-directive.ts";
 import { Gate } from "./gate.ts";
-import { summarizeThread } from "./summary.ts";
+import { summarizeThread, prioritizeSummary } from "./summary.ts";
 import { withRetry } from "./retry.ts";
 import { PI_CLI, piArgs, piEnv } from "./config.ts";
 import { renderContractsPrompt, renderPersonaPrompt } from "./persona.ts";
@@ -391,7 +391,14 @@ async function runAttempt(
         }
       }
       if (record.type === "tool_execution_start" && callId) {
-        toolSpans.set(callId, store.startSpan(task.id, "tool", name, rootSpan, { toolCallId: callId }));
+        const argsPreview = previewValue(extractArgs(record as Record<string, unknown>), 240);
+        toolSpans.set(
+          callId,
+          store.startSpan(task.id, "tool", name, rootSpan, {
+            toolCallId: callId,
+            ...(argsPreview ? { argsPreview } : {}),
+          }),
+        );
       }
       if (record.type === "tool_execution_end") {
         const output = record.result ?? record.output ?? record.error ?? null;
@@ -432,6 +439,13 @@ async function runAttempt(
   const commitTranscript = (): string => {
     let text = transcript;
     const parsed = extractStateDirectives(text);
+    for (const bad of parsed.rejected) {
+      store.appendEvent(task.id, "state_directive_rejected", {
+        raw: bad.raw.slice(0, 200),
+        reason: bad.reason,
+      });
+      hooks.onStatus?.(`state rejected: ${bad.reason}`);
+    }
     if (parsed.directives.length > 0) {
       text = parsed.cleaned;
       const shortState = new ShortStateStore(cfg.dataDir);
@@ -590,7 +604,7 @@ async function runAttempt(
           kind: "summary",
           stability: "stable",
           title: "## 更早对话的摘要（已压缩，因果细节以最近对话为准）",
-          body: summary.trim(),
+          body: prioritizeSummary(summary),
         });
       }
       if (context.text) {

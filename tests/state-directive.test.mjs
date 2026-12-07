@@ -41,12 +41,49 @@ const check = (name, ok, extra = "") => {
   check("lowercases the key", directives[0].key === "deployport", JSON.stringify(directives[0]));
 }
 
-// 6) a malformed directive is left alone rather than half-parsed
+// 6) a malformed directive is left alone rather than half-parsed, and surfaced in rejected
 {
   const text = "<!--state: bad key with spaces=1-->";
-  const { directives, cleaned } = extractStateDirectives(text);
+  const { directives, rejected, cleaned } = extractStateDirectives(text);
   check("ignores malformed keys", directives.length === 0, JSON.stringify(directives));
   check("leaves malformed text untouched", cleaned === text, JSON.stringify(cleaned));
+  check("records malformed directive in rejected", rejected.length === 1 && rejected[0].raw === text && rejected[0].reason.length > 0, JSON.stringify(rejected));
+}
+
+// 9) multi-key directive in one tag (regression: conv #1735/#1739/#1741)
+{
+  const reply = "**Q20：平时用 AI 的体会是什么？**\n\n<!--state: drill=字节41题; idx=20-->";
+  const { directives, rejected, cleaned } = extractStateDirectives(reply);
+  check(
+    "extracts multi-key state directive",
+    JSON.stringify(directives) === JSON.stringify([
+      { key: "drill", value: "字节41题", ttl: undefined },
+      { key: "idx", value: "20", ttl: undefined },
+    ]),
+    JSON.stringify(directives),
+  );
+  check("strips multi-key tag from reply", cleaned === "**Q20：平时用 AI 的体会是什么？**", JSON.stringify(cleaned));
+  check("no rejection for valid multi-key tag", rejected.length === 0, JSON.stringify(rejected));
+}
+
+// 10) multi-key directive shares optional ttl across all pairs
+{
+  const { directives, rejected } = extractStateDirectives("<!--state: drill=字节41题; idx=20; ttl=12h-->");
+  check(
+    "multi-key shares ttl",
+    directives.length === 2 && directives.every((d) => d.ttl === "12h") && rejected.length === 0,
+    JSON.stringify({ directives, rejected }),
+  );
+}
+
+// 11) other malformed shapes (missing =, ttl-only, empty) are rejected explicitly
+{
+  const r1 = extractStateDirectives("<!--state: no_equals_here-->");
+  check("rejects segment without =", r1.directives.length === 0 && r1.rejected.length === 1, JSON.stringify(r1));
+  const r2 = extractStateDirectives("<!--state: ttl=12h-->");
+  check("rejects ttl-only tag", r2.directives.length === 0 && r2.rejected.length === 1, JSON.stringify(r2));
+  const r3 = extractStateDirectives("<!--state:   -->");
+  check("rejects empty tag", r3.directives.length === 0 && r3.rejected.length === 1, JSON.stringify(r3));
 }
 
 // 7) plain text passes through unchanged

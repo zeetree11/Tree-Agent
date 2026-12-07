@@ -18,7 +18,10 @@ const SUMMARY_PROMPT = `你是对话压缩器。输入是「上一版摘要」�
 
 要求：
 - 中文，≤ 600 字，纯文本，不要 JSON、不要代码块
-- 用下面的结构，没有内容的段落可以省略：
+- 用下面的结构（把「未决问题 / 当前任务进展」放在最前面，避免后续按尾部截断时丢失进度），没有内容的段落可以省略：
+
+## 未决问题
+- ...
 
 ## 已确认事实
 - ...
@@ -26,13 +29,52 @@ const SUMMARY_PROMPT = `你是对话压缩器。输入是「上一版摘要」�
 ## 用户指令与偏好
 - ...
 
-## 未决问题
-- ...
-
 ## 关键实体
 - ...
 
 只输出摘要正文，不要任何解释。`;
+
+/**
+ * Promote the `## 未决问题` (active progress / open threads) section to the very front of a
+ * rolling summary.
+ *
+ * `compose.ts` trims `summary` from the tail when over budget (`drop: "tail"`). Putting open
+ * progress first guarantees that "we stopped at Q20" survives truncation even when historical
+ * facts are long — including for summaries already stored in `thread_state` before this change.
+ */
+export function prioritizeSummary(text: string): string {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return "";
+
+  const lines = trimmed.split(/\r?\n/);
+  const preamble: string[] = [];
+  const sections: Array<{ heading: string; lines: string[] }> = [];
+
+  for (const line of lines) {
+    if (/^##\s+/.test(line)) {
+      sections.push({ heading: line.trim(), lines: [line] });
+    } else if (sections.length === 0) {
+      preamble.push(line);
+    } else {
+      sections[sections.length - 1].lines.push(line);
+    }
+  }
+
+  const openIdx = sections.findIndex((section) => /^##\s*未决问题/.test(section.heading));
+  if (openIdx <= 0) return trimmed;
+
+  const [openSection] = sections.splice(openIdx, 1);
+  sections.unshift(openSection);
+
+  const blocks: string[] = [];
+  const pre = preamble.join("\n").trim();
+  if (pre) blocks.push(pre);
+  for (const section of sections) {
+    const body = section.lines.join("\n").trim();
+    if (body) blocks.push(body);
+  }
+  return blocks.join("\n\n");
+}
 
 /**
  * Compress the cold part of a thread into a rolling summary.
@@ -92,5 +134,5 @@ export async function summarizeThread(
     await rpc.dispose();
   }
 
-  return output.trim().slice(0, maxChars);
+  return prioritizeSummary(output.trim()).slice(0, maxChars);
 }

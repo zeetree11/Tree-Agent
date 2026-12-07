@@ -33,6 +33,36 @@ check("noise list is exported", NOISE_TYPES.includes("message_update") && isNois
   check("drops unrelated fields", payload.extra === undefined, JSON.stringify(payload));
 }
 
+// 2b) tool_execution_start keeps compacted args so spans/events show what command or path ran
+{
+  const kept = persistRecord({
+    type: "tool_execution_start",
+    toolName: "bash",
+    toolCallId: "call_start_1",
+    args: { command: "sed -n '80,112p' /workspace/interview/41.md" },
+    extra: "ignored",
+  });
+  check("keeps tool_execution_start", kept?.type === "tool_execution_start");
+  check(
+    "persists tool args on start",
+    kept?.payload?.args?.command === "sed -n '80,112p' /workspace/interview/41.md",
+    JSON.stringify(kept?.payload),
+  );
+  check("drops unrelated fields on start", kept?.payload?.extra === undefined, JSON.stringify(kept?.payload));
+
+  const hugeStart = persistRecord({
+    type: "tool_execution_start",
+    toolName: "write",
+    toolCallId: "call_start_2",
+    input: { path: "/workspace/big.md", content: "x".repeat(4000) },
+  });
+  check(
+    "truncates oversized tool args",
+    hugeStart?.payload?.args?.truncated === true && hugeStart?.payload?.args?.preview?.length <= 600,
+    JSON.stringify(hugeStart?.payload),
+  );
+}
+
 // 3) a failed tool call is marked
 {
   const kept = persistRecord({ type: "tool_execution_end", toolName: "bash", error: "exit 1" });
