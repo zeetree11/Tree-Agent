@@ -27,6 +27,7 @@ import { KnowledgeStore, formatHits } from "./knowledge.ts";
 import { ProposalStore } from "./proposal.ts";
 import { buildDigest as buildDailyDigest, digestDue, formatDigest } from "./digest.ts";
 import { attachmentNote, saveAttachment } from "./inbound.ts";
+import { MessageCoalescer, coalesceConfigFromEnv } from "./coalesce.ts";
 import { InterruptRegistry, isStopCommand } from "./interrupt.ts";
 import { FeedbackStore, appendCases } from "./feedback.ts";
 import { captureComplaintIfAny, postProcessReply, resolvePendingApproval, resolvePendingProposal } from "./turn.ts";
@@ -1249,19 +1250,157 @@ async function cmdServe(args: string[]): Promise<number> {
   // 每个线程对外的发送函数：handler 里才知道 chatId，排水时只能靠这张表。
   const channelSenders = new Map<string, (text: string) => Promise<void>>();
 
+  type SendFn = (chatId: string, text: string, promptText?: string) => Promise<void>;
+  type MediaFn = (chatId: string, path: string, caption?: string) => Promise<void>;
+
+  const processMessage = async (
+    message: Incoming,
+    send: SendFn,
+    media?: MediaFn,
+    alreadyClaimedMessageId = false,
+  ) => {
+    const result = ingest(deps, alreadyClaimedMessageId ? { ...message, messageId: undefined } : message);
+    channelSenders.set(result.thread, (text) => send(message.chatId, text, message.text));
+    if (result.duplicate) {
+      dim(`duplicate message ${message.messageId ?? "(coalesced)"} ignored`);
+      return;
+    }
+    dim(`event #${result.eventId} ${result.speaker} @ ${result.thread}`);
+    // A complaint is the cheapest possible failure signal, and it arrives exactly when the failure
+    // does. Capture the pair it refers to as a draft; nothing becomes a test without review.
+    captureComplaintIfAny(feedback, result.thread, message.text, dim);
+    // 同线程上一条还在处理时，不直接抛 interrupts.start 异常吃掉消息，而是入队并在结束后由 drainQueue 接力回复。
+    if (busy.has(result.thread) || interrupts.current(result.thread)) {
+      store.createTask(message.text, cfg.workspace, result.thread);
+      dim(`线程 ${result.thread} 忙碌，消息已排队等待上一条结束`);
+      await send(message.chatId, "上一条还在处理，这条我先记下排队，处理完马上回你。", message.text).catch(() => {});
+      return;
+    }
+    // Bind the proactive sender before the task runs: a `send` tool call must reach the
+    // conversation that is being answered, and the per-task quota restarts here.
+    control.setSession(
+      result.thread,
+      (text) => send(message.chatId, text, message.text),
+      media ? (filePath, caption) => media(message.chatId, filePath, caption) : undefined,
+    );
+    busy.add(result.thread);
+    const taskId = store.createTask(message.text, cfg.workspace, result.thread);
+    store.markRunning(taskId);
+    const running = interrupts.start(result.thread, taskId);
+    // 长任务低打扰进度提示（默认 30s / 90s，结合真实工具活动，模型用过 send/orchestrate 时静默，PI_RT_PROGRESS_PINGS=0 可关）。
+    const progress = new ProgressTracker();
+    progress.start((text) => send(message.chatId, text, message.text));
+    const clearProgress = () => progress.stop();
+    let reply: string;
+    try {
+      reply = await runTask(
+        store,
+        cfg,
+        store.getTask(taskId)!,
+        {
+          onStatus: dim,
+          onActivity: (activity) => progress.observe(activity),
+          onText: () => progress.observeText(),
+          recordUserEvent: false,
+          signal: running.controller.signal,
+        },
+        memory,
+      );
+      const outcome = postProcessReply(
+        { store, memory, reminders: reminderStore, approvals, log: dim },
+        {
+          reply,
+          thread: result.thread,
+          channel: message.channel,
+          chatId: message.chatId,
+          taskId,
+          requestText: message.text,
+        },
+      );
+      if (outcome.kind === "approval") {
+        await send(message.chatId, outcome.cleaned || outcome.approval.prompt, message.text);
+        if (outcome.cleaned) await send(message.chatId, outcome.approval.prompt, message.text);
+        return;
+      }
+
+      let finalReply = outcome.text;
+      if (media) {
+        const attachments = extractAttachments(outcome.text, { workspace: cfg.workspace, max: 2 });
+        for (const attachment of attachments) {
+          try {
+            await media(message.chatId, attachment.path, undefined);
+            dim(`附件已发送：${attachment.path}（${(attachment.bytes / 1024).toFixed(1)}KB）`);
+          } catch (error) {
+            dim(`附件发送失败：${(error as Error).message}`);
+          }
+        }
+        if (attachments.length > 0) finalReply = softenMention(outcome.text, attachments, cfg.workspace);
+      }
+      await send(message.chatId, finalReply, message.text);
+      const pending = store.pendingTurnCount(result.thread);
+      if (pending >= cfg.batchTurns) {
+        dim(`累积 ${pending} 轮，提炼记忆…`);
+        await runDistill(store, memory, cfg, result.thread, 20, dim);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      // 被用户叫停不是失败：不要用"执行失败"吓人，也不该把它计入错误率
+      if (/abort|停止/i.test(reason) || running.controller.signal.aborted) {
+        console.log(`任务已停止：${taskId}`);
+        store.appendEvent(taskId, "task_interrupted_done", { reason });
+        await send(message.chatId, "已停止。", message.text).catch(() => {});
+      } else {
+        console.error(`failed to handle message: ${reason}`);
+        await send(message.chatId, `执行失败：${reason.slice(0, 300)}`, message.text).catch(() => {});
+      }
+    } finally {
+      // Both must be released: a leaked busy flag blocks new messages, a leaked interrupt entry
+      // blocks the *next* task on this thread with a misleading "already running" error.
+      clearProgress();
+      interrupts.finish(result.thread);
+      busy.delete(result.thread);
+      // 本次结束后检查积压：重启/reap 留下的 queued 任务必须有人接，否则永远不执行。
+      void drainQueue();
+    }
+  };
+
+  // 多图 / 连发消息合并防抖：QQ 等平台一次发多张图会拆成多条独立事件，短窗口内合并后再进入任务队列，
+  // 避免第 1 张图立刻锁住线程导致第 2 张图和紧跟的说明文字反复触发「上一条还在处理」排队。
+  const coalesceCfg = coalesceConfigFromEnv();
+  if (coalesceCfg.textWindowMs > 0) {
+    dim(`消息合并防抖已启用：文本 ${coalesceCfg.textWindowMs}ms / 纯附件 ${coalesceCfg.attachmentWindowMs}ms / 上限 ${coalesceCfg.maxWaitMs}ms`);
+  } else {
+    dim("消息合并防抖已关闭（PI_RT_DEBOUNCE_MS=0）");
+  }
+  const coalescer = new MessageCoalescer<{ send: SendFn; media?: MediaFn }>({
+    config: coalesceCfg,
+    onFlush: async ({ message, count, waitedMs, meta }) => {
+      if (count > 1) {
+        const thread = `${message.channel}:${message.chatId}`;
+        dim(`[合并] ${thread} ${count} 条连发消息已合并为 1 条（等待 ${waitedMs}ms）`);
+        store.appendEvent("", "message_coalesced", { thread, count, waitedMs });
+      }
+      await processMessage(message, meta.send, meta.media, true);
+    },
+    onError: (error) => {
+      console.error(`coalesce flush failed: ${error instanceof Error ? error.message : String(error)}`);
+    },
+  });
+
   const handler = async (
     message: Incoming,
-    send: (chatId: string, text: string) => Promise<void>,
-    media?: (chatId: string, path: string, caption?: string) => Promise<void>,
+    send: SendFn,
+    media?: MediaFn,
   ) => {
     // A stop command must be handled before anything else: it is the only message whose whole
-    // purpose is to affect a task that is already running.
+    // purpose is to affect a task that is already running (or still buffered in debounce).
     if (isStopCommand(message.text)) {
       const thread = `${message.channel}:${message.chatId}`;
+      const stoppedPending = coalescer.cancelThread(thread);
       const stoppedTask = interrupts.abort(thread);
       const stoppedOrch = control.abortOrchestration(thread);
-      const stopped = stoppedTask || stoppedOrch;
-      store.appendEvent("", "task_interrupt", { thread, stopped, stoppedTask, stoppedOrch, text: message.text });
+      const stopped = stoppedTask || stoppedOrch || stoppedPending > 0;
+      store.appendEvent("", "task_interrupt", { thread, stopped, stoppedTask, stoppedOrch, stoppedPending, text: message.text });
       await send(message.chatId, stopped ? "好，停了。" : "现在没有在跑的任务。");
       return;
     }
@@ -1346,115 +1485,20 @@ async function cmdServe(args: string[]): Promise<number> {
       return;
     }
     // In a group, every message reaches us. Answering all of them is noisy and expensive, so we
-    // stay quiet unless the bot was mentioned (DMs are always addressed).
-
-    if (!shouldAnswer(message, { noMentionGroups, wakeWords })) {
+    // stay quiet unless the bot was mentioned (DMs are always addressed) — or the same speaker is
+    // appending a follow-up image/line to a batch that already addressed us moments ago.
+    if (!shouldAnswer(message, { noMentionGroups, wakeWords }) && !coalescer.hasPending(message)) {
       dim(`群消息未 @ 我，跳过：${message.text.slice(0, 20)}｜at=[${(message.mentions ?? []).join(",")}]`);
       return;
     }
-    const result = ingest(deps, message);
-    channelSenders.set(result.thread, (text) => send(message.chatId, text));
-    if (result.duplicate) {
+
+    // 传输层 messageId 去重提前到防抖之前，避免重投消息混入批次或合并后丢失其余 messageId 的去重记录。
+    if (message.messageId && !store.claimMessage(message.channel, message.messageId)) {
       dim(`duplicate message ${message.messageId} ignored`);
       return;
     }
-    dim(`event #${result.eventId} ${result.speaker} @ ${result.thread}`);
-    // A complaint is the cheapest possible failure signal, and it arrives exactly when the failure
-    // does. Capture the pair it refers to as a draft; nothing becomes a test without review.
-    captureComplaintIfAny(feedback, result.thread, message.text, dim);
-    // 同线程上一条还在处理时，不直接抛 interrupts.start 异常吃掉消息，而是入队并在结束后由 drainQueue 接力回复。
-    if (busy.has(result.thread) || interrupts.current(result.thread)) {
-      store.createTask(message.text, cfg.workspace, result.thread);
-      dim(`线程 ${result.thread} 忙碌，消息已排队等待上一条结束`);
-      await send(message.chatId, "上一条还在处理，这条我先记下排队，处理完马上回你。").catch(() => {});
-      return;
-    }
-    // Bind the proactive sender before the task runs: a `send` tool call must reach the
-    // conversation that is being answered, and the per-task quota restarts here.
-    control.setSession(
-      result.thread,
-      (text) => send(message.chatId, text),
-      media ? (filePath, caption) => media(message.chatId, filePath, caption) : undefined,
-    );
-    busy.add(result.thread);
-    const taskId = store.createTask(message.text, cfg.workspace, result.thread);
-    store.markRunning(taskId);
-    const running = interrupts.start(result.thread, taskId);
-    // 长任务低打扰进度提示（默认 30s / 90s，结合真实工具活动，模型用过 send/orchestrate 时静默，PI_RT_PROGRESS_PINGS=0 可关）。
-    const progress = new ProgressTracker();
-    progress.start((text) => send(message.chatId, text));
-    const clearProgress = () => progress.stop();
-    let reply: string;
-    try {
-      reply = await runTask(
-        store,
-        cfg,
-        store.getTask(taskId)!,
-        {
-          onStatus: dim,
-          onActivity: (activity) => progress.observe(activity),
-          onText: () => progress.observeText(),
-          recordUserEvent: false,
-          signal: running.controller.signal,
-        },
-        memory,
-      );
-      const outcome = postProcessReply(
-        { store, memory, reminders: reminderStore, approvals, log: dim },
-        {
-          reply,
-          thread: result.thread,
-          channel: message.channel,
-          chatId: message.chatId,
-          taskId,
-          requestText: message.text,
-        },
-      );
-      if (outcome.kind === "approval") {
-        await send(message.chatId, outcome.cleaned || outcome.approval.prompt);
-        if (outcome.cleaned) await send(message.chatId, outcome.approval.prompt);
-        return;
-      }
 
-      let finalReply = outcome.text;
-      if (media) {
-        const attachments = extractAttachments(outcome.text, { workspace: cfg.workspace, max: 2 });
-        for (const attachment of attachments) {
-          try {
-            await media(message.chatId, attachment.path, undefined);
-            dim(`附件已发送：${attachment.path}（${(attachment.bytes / 1024).toFixed(1)}KB）`);
-          } catch (error) {
-            dim(`附件发送失败：${(error as Error).message}`);
-          }
-        }
-        if (attachments.length > 0) finalReply = softenMention(outcome.text, attachments, cfg.workspace);
-      }
-      await send(message.chatId, finalReply);
-      const pending = store.pendingTurnCount(result.thread);
-      if (pending >= cfg.batchTurns) {
-        dim(`累积 ${pending} 轮，提炼记忆…`);
-        await runDistill(store, memory, cfg, result.thread, 20, dim);
-      }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      // 被用户叫停不是失败：不要用"执行失败"吓人，也不该把它计入错误率
-      if (/abort|停止/i.test(reason) || running.controller.signal.aborted) {
-        console.log(`任务已停止：${taskId}`);
-        store.appendEvent(taskId, "task_interrupted_done", { reason });
-        await send(message.chatId, "已停止。").catch(() => {});
-      } else {
-        console.error(`failed to handle message: ${reason}`);
-        await send(message.chatId, `执行失败：${reason.slice(0, 300)}`).catch(() => {});
-      }
-    } finally {
-      // Both must be released: a leaked busy flag blocks new messages, a leaked interrupt entry
-      // blocks the *next* task on this thread with a misleading "already running" error.
-      clearProgress();
-      interrupts.finish(result.thread);
-      busy.delete(result.thread);
-      // 本次结束后检查积压：重启/reap 留下的 queued 任务必须有人接，否则永远不执行。
-      void drainQueue();
-    }
+    coalescer.push(message, { send, media });
   };
 
   /**
@@ -1757,11 +1801,11 @@ async function cmdServe(args: string[]): Promise<number> {
               console.log(`收到附件 ${saved.length} 个，失败 ${failed.length} 个`);
             }
           }
-          return handler(incoming, async (_chatId, text) => {
+          return handler(incoming, async (_chatId, text, promptText) => {
             // Length is a product decision, not a model preference: SOUL.md says "短句" and the
             // model still wrote 200-character answers. The cap is mechanical, and it steps aside
             // when the user actually asked for detail.
-            const brevity = enforceBrevity(text, incoming.chatType === "group" ? "group" : "dm", incoming.text);
+            const brevity = enforceBrevity(text, incoming.chatType === "group" ? "group" : "dm", promptText ?? incoming.text);
             if (brevity.trimmed) dim(`[简短化 ${text.length} → ${brevity.text.length} 字：${brevity.reason ?? ""}]`);
             await client.send(sendTargetFromChatId(message.chatId), brevity.text);
           },
@@ -1880,6 +1924,7 @@ async function cmdServe(args: string[]): Promise<number> {
     sender!.close();
     return 0;
   } finally {
+    coalescer.clear();
     if (maintenanceTimer) clearInterval(maintenanceTimer);
     stopIndexLoop();
     await control.close().catch(() => {});

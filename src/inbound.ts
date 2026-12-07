@@ -87,6 +87,8 @@ export function saveAttachment(input: {
   return { ok: true, path: shown, bytes: input.buffer.length };
 }
 
+export const ATTACHMENT_FOOTER = "（以上附件已保存到工作区，直接用 read/bash 打开；PDF 需要先转文本。）";
+
 /**
  * The line prepended to the user's text.
  *
@@ -98,5 +100,5 @@ export function attachmentNote(saved: Array<{ path: string; kind: "file" | "imag
   const lines = saved.map((item) => `[${item.kind === "image" ? "图片" : "文件"}] ${item.path}`);
   if (failed.length > 0) lines.push(`[附件失败] ${failed.join("；")}`);
   if (lines.length === 0) return "";
-  return `${lines.join("\n")}\n（以上附件已保存到工作区，直接用 read/bash 打开；PDF 需要先转文本。）`;
+  return `${lines.join("\n")}\n${ATTACHMENT_FOOTER}`;
 }
