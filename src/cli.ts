@@ -2312,9 +2312,13 @@ async function main(): Promise<number> {
           console.log("知识库是空的。用 `knowledge add <文件>` 导入。");
           return 0;
         }
-        for (const doc of docs) console.log(`${doc.source}  ${doc.chunks} 段 / ${doc.chars} 字符`);
+        for (const doc of docs) {
+          const shape = doc.parents > 0 ? `${doc.parents} 父块 / ${doc.chunks} 子块` : `${doc.chunks} 段`;
+          console.log(`${doc.source}  ${shape} / ${doc.chars} 字符`);
+        }
         const stats = store.stats();
-        console.log(`— 共 ${stats.documents} 篇，${stats.chunks} 段（模型 ${stats.models.join(",") || "无"}）`);
+        const totalShape = stats.parents > 0 ? `${stats.parents} 父块 / ${stats.chunks} 子块` : `${stats.chunks} 段`;
+        console.log(`— 共 ${stats.documents} 篇，${totalShape}（模型 ${stats.models.join(",") || "无"}）`);
         return 0;
       }
       if (sub === "add") {
@@ -2327,7 +2331,7 @@ async function main(): Promise<number> {
         const text = target === "-" ? readFileSync(0, "utf8") : readFileSync(target, "utf8");
         const source = alias ?? (target === "-" ? `stdin-${Date.now()}` : path.basename(target));
         const result = await store.add(source, text);
-        console.log(`已导入 ${result.source}：${result.chunks} 段（模型 ${result.model}）`);
+        console.log(`已导入 ${result.source}：${result.parents} 父块 / ${result.chunks} 子块（模型 ${result.model}）`);
         return 0;
       }
       if (sub === "search") {

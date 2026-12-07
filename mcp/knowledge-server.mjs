@@ -2,24 +2,31 @@
 /**
  * MCP server for the document knowledge base.
  *
- * Reads the same SQLite file the runtime uses, with the same chunk/embedding code path, so a
- * document ingested by the CLI is immediately searchable from chat without a sync step.
+ * Reads the same SQLite file the runtime uses, sharing the exact same structured parent-child
+ * chunking and small-to-big retrieval modules in `mcp/lib/`, so a document ingested by the CLI
+ * is immediately searchable from chat without a sync step.
  *
- * Write access is limited to `knowledge_add`, and it only touches `knowledge_chunks`. The memory
- * tables are not reachable from here — a document must never be able to masquerade as something
- * the user said.
+ * Write access is limited to `knowledge_add`, and it only touches `knowledge_parents` /
+ * `knowledge_chunks`. The memory tables are not reachable from here — a document must never be
+ * able to masquerade as something the user said.
  */
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { blobToVector, cosine, embedText } from "./lib/embed.mjs";
+import { chunkDocument, chunkText } from "./lib/knowledge-chunker.mjs";
+import {
+  addDocument,
+  formatKnowledgeHits,
+  listDocuments,
+  openKnowledgeDb,
+  searchDocuments,
+} from "./lib/knowledge-store.mjs";
 
 const LOCAL_DB = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "data", "runtime.db");
 const DB_PATH = process.env.PI_RT_DB ?? (existsSync("/data") ? "/data/runtime.db" : LOCAL_DB);
 const PROTOCOL_VERSION = "2024-11-05";
-const CHUNK_CHARS = 600;
-const CHUNK_OVERLAP = 80;
+
+export { chunkDocument, chunkText };
 
 const TOOLS = [
   {
@@ -59,74 +66,13 @@ const TOOLS = [
   },
 ];
 
-export function chunkText(text, chars = CHUNK_CHARS, overlap = CHUNK_OVERLAP) {
-  const normalized = String(text ?? "").replace(/\r\n/g, "\n").trim();
-  if (!normalized) return [];
-  if (normalized.length <= chars) return [normalized];
-  const chunks = [];
-  let start = 0;
-  while (start < normalized.length) {
-    let end = Math.min(normalized.length, start + chars);
-    if (end < normalized.length) {
-      const window = normalized.slice(start, end);
-      const boundary = Math.max(
-        window.lastIndexOf("\n\n"),
-        window.lastIndexOf("。"),
-        window.lastIndexOf("\n"),
-        window.lastIndexOf("；"),
-      );
-      if (boundary > chars * 0.7) end = start + boundary + 1;
-    }
-    const piece = normalized.slice(start, end).trim();
-    if (piece) chunks.push(piece);
-    if (end >= normalized.length) break;
-    start = Math.max(end - overlap, start + 1);
-  }
-  return chunks;
-}
-
-function openDb() {
-  const db = new DatabaseSync(DB_PATH);
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA busy_timeout = 5000;");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS knowledge_chunks (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      source          TEXT NOT NULL,
-      chunk_no        INTEGER NOT NULL,
-      text            TEXT NOT NULL,
-      embedding       BLOB,
-      embedding_model TEXT,
-      created_at      TEXT NOT NULL
-    );
-  `);
-  return db;
-}
-
 async function search(query, limit = 5) {
   const trimmed = String(query ?? "").trim();
   if (!trimmed) throw new Error("查询为空");
-  const { vector, model } = await embedText(trimmed);
-  const db = openDb();
+  const db = openKnowledgeDb(DB_PATH);
   try {
-    const rows = db
-      .prepare("SELECT * FROM knowledge_chunks WHERE embedding IS NOT NULL AND embedding_model = ?")
-      .all(model);
-    const hits = [];
-    for (const row of rows) {
-      const stored = blobToVector(row.embedding ?? null);
-      if (!stored || stored.length !== vector.length) continue;
-      const score = cosine(vector, stored);
-      if (score < 0.08) continue;
-      hits.push({ source: row.source, chunkNo: Number(row.chunk_no), text: String(row.text), score });
-    }
-    hits.sort((a, b) => b.score - a.score);
-    const top = hits.slice(0, Math.min(Math.max(Number(limit), 1), 10));
-    if (top.length === 0) return `知识库里没有和「${trimmed}」相关的内容。`;
-    return [
-      `## 知识库命中（${top.length} 段）`,
-      ...top.map((hit) => `\n### ${hit.source} #${hit.chunkNo}（相关度 ${hit.score.toFixed(2)}）\n${hit.text}`),
-    ].join("\n");
+    const hits = await searchDocuments(db, trimmed, { limit: Math.min(Math.max(Number(limit), 1), 10) });
+    return formatKnowledgeHits(hits, trimmed);
   } finally {
     db.close();
   }
@@ -137,34 +83,26 @@ async function add(source, text) {
   const body = String(text ?? "").trim();
   if (!name || !body) throw new Error("source 和 text 必填");
   if (body.length > 200_000) throw new Error("单次导入上限 20 万字符，请拆分");
-  const chunks = chunkText(body);
-  const db = openDb();
+  const db = openKnowledgeDb(DB_PATH);
   try {
-    db.prepare("DELETE FROM knowledge_chunks WHERE source = ?").run(name);
-    let model = "";
-    const createdAt = new Date().toISOString();
-    for (const [index, chunk] of chunks.entries()) {
-      const embedded = await embedText(chunk);
-      model = embedded.model;
-      db.prepare(
-        `INSERT INTO knowledge_chunks (source, chunk_no, text, embedding, embedding_model, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(name, index, chunk, Buffer.from(embedded.vector.buffer), embedded.model, createdAt);
-    }
-    return `已导入 ${name}：${chunks.length} 段（模型 ${model}）`;
+    const result = await addDocument(db, name, body);
+    return `已导入 ${result.source}：${result.parents} 父块 / ${result.chunks} 子块（模型 ${result.model}）`;
   } finally {
     db.close();
   }
 }
 
 function list() {
-  const db = openDb();
+  const db = openKnowledgeDb(DB_PATH);
   try {
-    const rows = db
-      .prepare("SELECT source, COUNT(*) chunks, SUM(LENGTH(text)) chars FROM knowledge_chunks GROUP BY source ORDER BY source")
-      .all();
+    const rows = listDocuments(db);
     if (rows.length === 0) return "（知识库还是空的）";
-    return rows.map((row) => `- ${row.source}: ${row.chunks} 段，${row.chars} 字符`).join("\n");
+    return rows
+      .map((row) => {
+        const shape = row.parents > 0 ? `${row.parents} 父块 / ${row.chunks} 子块` : `${row.chunks} 段`;
+        return `- ${row.source}: ${shape}，${row.chars} 字符`;
+      })
+      .join("\n");
   } finally {
     db.close();
   }
@@ -182,7 +120,7 @@ async function handle(message) {
     reply(id, {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: "knowledge", version: "1.0.0" },
+      serverInfo: { name: "knowledge", version: "1.1.0" },
     });
     return;
   }
@@ -212,24 +150,31 @@ async function handle(message) {
   if (typeof id !== "undefined") fail(id, `未知方法：${method}`);
 }
 
-let buffer = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => {
-  buffer += chunk;
-  let index = buffer.indexOf("\n");
-  while (index >= 0) {
-    const line = buffer.slice(0, index).trim();
-    buffer = buffer.slice(index + 1);
-    if (line) {
-      try {
-        const message = JSON.parse(line);
-        void handle(message).catch((error) => {
-          if (message?.id !== undefined) fail(message.id, error.message);
-        });
-      } catch {
-        /* ignore malformed line */
+// Guard stdin loop so tests can safely import `chunkText` / `chunkDocument` without hanging
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  let buffer = "";
+  let queue = Promise.resolve();
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    let index = buffer.indexOf("\n");
+    while (index >= 0) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      if (line) {
+        try {
+          const message = JSON.parse(line);
+          queue = queue.then(() =>
+            handle(message).catch((error) => {
+              if (message?.id !== undefined) fail(message.id, error.message);
+            }),
+          );
+        } catch {
+          /* ignore malformed line */
+        }
       }
+      index = buffer.indexOf("\n");
     }
-    index = buffer.indexOf("\n");
-  }
-});
+  });
+}
