@@ -1246,12 +1246,16 @@ async function cmdServe(args: string[]): Promise<number> {
   // One handler for every transport: identity → event → run → reply → maybe distil.
   const interrupts = new InterruptRegistry();
 
-  let draining = false;
-  // 每个线程对外的发送函数：handler 里才知道 chatId，排水时只能靠这张表。
-  const channelSenders = new Map<string, (text: string) => Promise<void>>();
-
   type SendFn = (chatId: string, text: string, promptText?: string) => Promise<void>;
   type MediaFn = (chatId: string, path: string, caption?: string) => Promise<void>;
+  type ChannelSenderEntry = {
+    send: (text: string, promptText?: string) => Promise<void>;
+    media?: (filePath: string, caption?: string) => Promise<void>;
+  };
+
+  let draining = false;
+  // 每个线程对外的发送函数（含文本与媒体）：handler 里才知道 chatId，排水时靠这张表。
+  const channelSenders = new Map<string, ChannelSenderEntry>();
 
   const processMessage = async (
     message: Incoming,
@@ -1260,7 +1264,10 @@ async function cmdServe(args: string[]): Promise<number> {
     alreadyClaimedMessageId = false,
   ) => {
     const result = ingest(deps, alreadyClaimedMessageId ? { ...message, messageId: undefined } : message);
-    channelSenders.set(result.thread, (text) => send(message.chatId, text, message.text));
+    channelSenders.set(result.thread, {
+      send: (text, promptText) => send(message.chatId, text, promptText ?? message.text),
+      media: media ? (filePath, caption) => media(message.chatId, filePath, caption) : undefined,
+    });
     if (result.duplicate) {
       dim(`duplicate message ${message.messageId ?? "(coalesced)"} ignored`);
       return;
@@ -1526,7 +1533,11 @@ async function cmdServe(args: string[]): Promise<number> {
         const running = interrupts.start(next.thread, next.id);
         try {
           console.log(`drain: 执行积压任务 ${next.id}`);
-          control.setSession(next.thread, replySender);
+          control.setSession(
+            next.thread,
+            (text) => replySender.send(text, next.prompt),
+            replySender.media,
+          );
           const reply = await runTask(
             store,
             cfg,
@@ -1534,16 +1545,29 @@ async function cmdServe(args: string[]): Promise<number> {
             { onStatus: dim, recordUserEvent: false, signal: running.controller.signal },
             memory,
           );
+          let finalReply = reply;
+          if (replySender.media) {
+            const attachments = extractAttachments(reply, { workspace: cfg.workspace, max: 2 });
+            for (const attachment of attachments) {
+              try {
+                await replySender.media(attachment.path, undefined);
+                dim(`附件已发送：${attachment.path}（${(attachment.bytes / 1024).toFixed(1)}KB）`);
+              } catch (error) {
+                dim(`附件发送失败：${(error as Error).message}`);
+              }
+            }
+            if (attachments.length > 0) finalReply = softenMention(reply, attachments, cfg.workspace);
+          }
           store.finishTask(next.id, reply);
-          await replySender(reply);
+          await replySender.send(finalReply, next.prompt);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
           if (/abort|停止/i.test(reason) || running.controller.signal.aborted) {
             store.failTask(next.id, "已停止");
-            await replySender("已停止。").catch(() => {});
+            await replySender.send("已停止。", next.prompt).catch(() => {});
           } else {
             store.failTask(next.id, reason);
-            await replySender(`执行失败：${reason.slice(0, 300)}`).catch(() => {});
+            await replySender.send(`执行失败：${reason.slice(0, 300)}`, next.prompt).catch(() => {});
           }
         } finally {
           interrupts.finish(next.thread);

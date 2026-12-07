@@ -180,12 +180,17 @@ export function findConflicts(memoryBody: string, windowBody: string, limit = 3)
       if (score >= CONFLICT_EXACT) continue; // a duplicate; dedupe owns that case
 
       const candidateNumbers = numbersIn(candidate);
+      const candidateTopic = topicBigrams(candidate);
       const shareNumber = [...lineNumbers].some((value) => candidateNumbers.has(value));
-      const sharedTopic = [...lineTopic].filter((gram) => topicBigrams(candidate).has(gram)).length;
+      const sharedTopic = [...lineTopic].filter((gram) => candidateTopic.has(gram)).length;
+      const topicOverlap = containment(lineTopic, candidateTopic);
 
-      const byValue = lineNumbers.size > 0 && candidateNumbers.size > 0 && !shareNumber && sharedTopic >= 2;
+      // Require real topical overlap (containment >= 0.25), not just two accidental bigrams
+      // across unrelated long paragraphs that both happen to contain numbers.
+      const byValue =
+        lineNumbers.size > 0 && candidateNumbers.size > 0 && !shareNumber && sharedTopic >= 2 && topicOverlap >= 0.25;
       const byWording =
-        lineNumbers.size === 0 && candidateNumbers.size === 0 && containment(lineTopic, topicBigrams(candidate)) >= 0.35;
+        lineNumbers.size === 0 && candidateNumbers.size === 0 && topicOverlap >= 0.35;
 
       if (byValue || byWording) {
         found.push({ memory: raw.trim(), window: candidate, similarity: Number(score.toFixed(2)) });

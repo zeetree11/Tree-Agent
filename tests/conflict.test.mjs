@@ -93,5 +93,13 @@ const check = (name, ok, extra = "") => {
   check("strips speaker prefix", stripPrefix("[Rick] 内容") === "内容");
 }
 
+// 11) regression from seq 15346: unrelated long lines that both contain numbers must not false-positive
+{
+  const memory = "- [事实·3] 第四章开头分块只写入 /workspace/qingci4/chunk4.md，内容为「词与四声」开头：字声与词调关系、字声运用";
+  const window = "[助手] > 三、验收：在开工之前就把判定标准定好，机器能判的就不要人来判，比如 forbid_contains 红线、条目级 P/R/F1。";
+  const conflicts = findConflicts(memory, window);
+  check("unrelated long lines with numbers do not conflict", conflicts.length === 0, JSON.stringify(conflicts));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

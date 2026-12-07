@@ -25,8 +25,8 @@ export type BrevityLimits = {
 export const DEFAULT_LIMITS: Record<BrevityMode, BrevityLimits> = {
   // A group is a room with other people in it: two sentences, then stop.
   group: { sentences: 2, chars: 60 },
-  // Private chat can afford one more clause.
-  dm: { sentences: 3, chars: 120 },
+  // Private chat should stay concise on small talk without chopping real explanations in half.
+  dm: { sentences: 5, chars: 360 },
 };
 
 /**
@@ -37,11 +37,17 @@ const EXPAND_HINTS = [
   "为什么", "怎么", "如何", "方案", "分析", "步骤", "详细", "展开", "对比", "区别",
   "设计", "实现", "原理", "举例", "列出", "清单", "教程", "代码", "报错", "排查",
   "帮我写", "解释一下", "具体",
+  "回答", "答案", "正确", "下一题", "面试", "点评", "评价", "复盘", "总结", "完整", "改一版",
 ];
 
+/** Long substantive user input (e.g. a mock-interview answer or bug report) is never small talk. */
+const SUBSTANTIVE_INPUT_CHARS = 50;
+
 export function wantsDetail(userText: string): boolean {
-  const text = userText ?? "";
-  if (/^\/dream\b/i.test(text.trim())) return true;
+  const text = (userText ?? "").trim();
+  if (!text) return false;
+  if (/^\/dream\b/i.test(text)) return true;
+  if (text.length >= SUBSTANTIVE_INPUT_CHARS) return true;
   return EXPAND_HINTS.some((hint) => text.includes(hint));
 }
 

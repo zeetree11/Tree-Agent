@@ -80,4 +80,13 @@ check("plain greeting is not a detail request", wantsDetail("在吗") === false)
 check("thanks is not a detail request", wantsDetail("谢谢") === false);
 check("question with 怎么 is", wantsDetail("怎么部署") === true);
 
+// 10) regressions from Q22 mock-interview truncation
+{
+  const fullCritique = "……方向是对的，但循环定义了。\n\n**一、写入标准**：跨会话成立、影响未来决策、有来源可核。\n**二、版本化更新**：新记录生效，旧记录标 superseded。\n".repeat(4);
+  const longUserAnswer = "一条信息需要满足涉及一些比较个人化的内容，比如偏好，具有长期使用的价值，不像短期的记忆，比方说当前处理完成的任务。写进去后如果要更新，如果是冲突记忆，则在之前的记忆后面加上JSON尾缀来进行更新，打上时间戳";
+  check("substantive user answer (>=50 chars) is never truncated", enforceBrevity(fullCritique, "dm", longUserAnswer).trimmed === false);
+  check("asking for correct answer is never truncated", enforceBrevity(fullCritique, "dm", "那请给我正确的回答").trimmed === false);
+  check("next question prompt is treated as detail", wantsDetail("下一题") === true);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
