@@ -68,7 +68,7 @@ const CHANGE_TOOL = {
       id: { type: "integer", description: "update / delete / get 时必填。" },
       key: { type: "string", description: "create 时必填，稳定标识，如 user.city。" },
       content: { type: "string", description: "create / update 时的内容。" },
-      category: { type: "string", enum: ["preference", "fact", "event"], description: "create 时用，默认 fact。" },
+      category: { type: "string", enum: ["preference", "fact", "event", "lesson"], description: "create 时用，默认 fact。" },
       importance: { type: "integer", minimum: 1, maximum: 5, description: "可选，1–5。" },
       limit: { type: "integer", minimum: 1, maximum: 100, description: "list 时返回条数，默认 20。" },
     },

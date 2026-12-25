@@ -13,6 +13,15 @@ export type ConversationEventRow = {
   created_at: string;
 };
 
+export type ToolErrorSample = {
+  tool: string;
+  count: number;
+  lastSeen: string;
+  sampleTaskPrompt: string;
+  sampleArgs?: string;
+  sampleError?: string;
+};
+
 export type TaskRow = {
   id: string;
   prompt: string;
@@ -671,6 +680,103 @@ export class Store {
           GROUP BY thread HAVING newest < ?`,
       )
       .all(cutoff) as Array<{ thread: string; pending: number }>;
+  }
+
+  /**
+   * Aggregate recent failing tool spans for Dream reflection.
+   *
+   * Groups `spans(kind='tool', status='error')` by tool name and attaches the newest task prompt,
+   * args preview and (when persisted) the matching `tool_execution_end` error preview.
+   */
+  recentToolErrors(options: { sinceIso?: string | null; days?: number; limit?: number } = {}): ToolErrorSample[] {
+    const limit = Math.min(Math.max(options.limit ?? 8, 1), 30);
+    const cutoff =
+      options.sinceIso ?? new Date(Date.now() - Math.max(1, options.days ?? 14) * 86_400_000).toISOString();
+
+    const rows = this.db
+      .prepare(
+        `SELECT s.id, s.task_id, s.name, s.started_at, s.attrs, t.prompt
+           FROM spans s
+           LEFT JOIN tasks t ON t.id = s.task_id
+          WHERE s.kind = 'tool'
+            AND s.status = 'error'
+            AND s.started_at >= ?
+          ORDER BY s.id DESC
+          LIMIT 200`,
+      )
+      .all(cutoff) as Array<{
+      id: number;
+      task_id: string;
+      name: string;
+      started_at: string;
+      attrs: string | null;
+      prompt: string | null;
+    }>;
+
+    const byTool = new Map<string, ToolErrorSample & { taskId: string }>();
+    for (const row of rows) {
+      const existing = byTool.get(row.name);
+      if (existing) {
+        existing.count += 1;
+        continue;
+      }
+      let sampleArgs: string | undefined;
+      if (row.attrs) {
+        try {
+          const parsed = JSON.parse(row.attrs) as Record<string, unknown>;
+          if (typeof parsed.argsPreview === "string" && parsed.argsPreview.trim()) {
+            sampleArgs = parsed.argsPreview.trim().slice(0, 140);
+          }
+        } catch {
+          /* malformed attrs: ignore */
+        }
+      }
+      byTool.set(row.name, {
+        tool: row.name,
+        count: 1,
+        lastSeen: row.started_at,
+        sampleTaskPrompt: String(row.prompt ?? "").replace(/\s+/g, " ").trim().slice(0, 80),
+        sampleArgs,
+        taskId: row.task_id,
+      });
+    }
+
+    const eventStmt = this.db.prepare(
+      `SELECT payload FROM events
+        WHERE task_id = ? AND type = 'tool_execution_end'
+        ORDER BY seq DESC LIMIT 12`,
+    );
+
+    const out: ToolErrorSample[] = [];
+    for (const entry of [...byTool.values()].sort((a, b) => b.count - a.count || b.lastSeen.localeCompare(a.lastSeen)).slice(0, limit)) {
+      let sampleError: string | undefined;
+      try {
+        const events = eventStmt.all(entry.taskId) as Array<{ payload: string }>;
+        for (const ev of events) {
+          const parsed = JSON.parse(ev.payload) as Record<string, unknown>;
+          const evName = String(parsed.toolName ?? parsed.name ?? "");
+          if (evName && evName !== entry.tool) continue;
+          if (parsed.isError !== true && !parsed.error) continue;
+          const rawErr = parsed.error ?? parsed.result ?? parsed.output ?? "";
+          const text = typeof rawErr === "string" ? rawErr : JSON.stringify(rawErr);
+          if (text && text.trim()) {
+            sampleError = text.replace(/\s+/g, " ").trim().slice(0, 160);
+            break;
+          }
+        }
+      } catch {
+        /* best-effort error preview */
+      }
+      out.push({
+        tool: entry.tool,
+        count: entry.count,
+        lastSeen: entry.lastSeen,
+        sampleTaskPrompt: entry.sampleTaskPrompt,
+        ...(entry.sampleArgs ? { sampleArgs: entry.sampleArgs } : {}),
+        ...(sampleError ? { sampleError } : {}),
+      });
+    }
+    return out;
   }
 
   close(): void {

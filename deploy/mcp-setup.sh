@@ -15,6 +15,7 @@ CONF_DIR=$DATA/.pi/agent
 echo "== 1) 放置 MCP server =="
 mkdir -p "$MCP_DIR" "$CONF_DIR"
 cp /opt/pi-runtime/mcp/fetch-server.mjs \
+   /opt/pi-runtime/mcp/browser-server.mjs \
    /opt/pi-runtime/mcp/memory-server.mjs \
    /opt/pi-runtime/mcp/knowledge-server.mjs \
    /opt/pi-runtime/mcp/spawn-server.mjs \
@@ -35,6 +36,13 @@ cat > "$CONF_DIR/mcp.json" <<'JSON'
       "exposure": "direct",
       "description": "读取公网网页并返回纯文本（自动去标签、限长）",
       "timeout": 900
+    },
+    "browser": {
+      "command": "node",
+      "args": ["/workspace/mcp/browser-server.mjs"],
+      "exposure": "direct",
+      "description": "通过 CDP 接管真实浏览器标签页（读取 SPA/登录态页面、安全交互与截屏）",
+      "timeout": 120
     },
     "memory": {
       "command": "node",

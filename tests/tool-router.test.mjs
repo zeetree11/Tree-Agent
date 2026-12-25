@@ -38,6 +38,9 @@ const CASES = [
   { text: "在知识库里查一下部署手册", expect: "mcp__knowledge__knowledge_search" },
   { text: "知识库里有哪些文档", expect: "mcp__knowledge__knowledge_list" },
   { text: "把这份规范导入知识库", expect: "mcp__knowledge__knowledge_add" },
+  { text: "看看浏览器里已打开的标签页", expect: "mcp__browser__browser_tabs" },
+  { text: "用浏览器打开这个 SPA 动态页面看看", expect: "mcp__browser__browser_open" },
+  { text: "帮我来一张网页截图", expect: "mcp__browser__browser_screenshot" },
 ];
 
 for (const item of CASES) {
@@ -62,6 +65,10 @@ for (const item of CASES) {
   check("明确要求时才暴露改自己", asked.tools.includes("mcp__spawn__propose_self_edit"), JSON.stringify(asked.tools));
   const mentionMemChange = routeTools("帮我查一下代码里 memory_change 的实现");
   check("提到工具名但无修改意图时不暴露 memory_change", !mentionMemChange.tools.includes("mcp__memory__memory_change"), JSON.stringify(mentionMemChange.tools));
+  const readBrowser = routeTools("帮我看下浏览器当前页面内容");
+  check("只看浏览器页面时不暴露 browser_act", !readBrowser.tools.includes("mcp__browser__browser_act"), JSON.stringify(readBrowser.tools));
+  const actBrowser = routeTools("在浏览器里点击登录按钮并填写表单");
+  check("明确操作页面时才暴露 browser_act", actBrowser.tools.includes("mcp__browser__browser_act"), JSON.stringify(actBrowser.tools));
 }
 
 // 兜底：绝不返回空集（空工具列表会让任务退化成聊天）

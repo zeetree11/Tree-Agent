@@ -99,18 +99,18 @@ node src/cli.ts serve --channel web
 | 层 | 能力 | 关键实现 |
 |---|---|---|
 | 接入 | 飞书长连接 / QQ OneBot / CLI / Web / Telegram | 幂等 `claimMessage` + 内容窗去重，群内 @ 或唤醒词才应答；Web 用 SSE；宿主进度播报 + 排队接力 |
-| 记忆 | 证据绑定的结构化事实、四态裁决、置信度门限、离线记忆巩固（租约锁去重/时间归一化/过期软删除）与显式 CRUD | `memory.ts` + `confidence.ts` + `dream.ts` + `memory_change`；`tentative` 永不注入 |
+| 记忆 | 证据绑定的结构化事实、四态裁决、置信度门限、离线记忆巩固（租约锁去重/时间归一化/过期软删除/反模式与策略教训 `lesson` 按需注入）与显式 CRUD | `memory.ts` + `confidence.ts` + `dream.ts` + `memory_change`；`tentative` 永不注入 |
 | 记忆检索 | SQLite 余弦 / Qdrant（水位增量索引 + 向量回填）/ Mem0 三引擎切换 | `memory-server.mjs`、`qdrant-engine.mjs`、`bench/recall.json` |
 | 文档知识 | 结构化父子文档切分（标题层级 + 代码/表格块保护，小块检索 + 大块回填）→ 向量 → `knowledge_search` / `knowledge_list` / `knowledge_add` | `knowledge.ts` + `mcp/lib/knowledge-chunker.mjs` + `knowledge-server.mjs`，与记忆严格分离 |
 | 上下文 | 分段预算、稳定性、淘汰顺序、跨段去重、冲突提示、token 校准、最近出站回注 | `compose.ts` + `outbound.ts` |
 | 人格 | `SOUL.md`（怎么说）+ `CONTRACTS.md`（怎么干），独立字符预算 | `persona.ts` |
-| 工具与路由 | 按任务动态路由 `--tools` + 可选 `codemode`；五个手写 MCP Server | `tool-router.ts`、`mcp/*-server.mjs` |
+| 工具与路由 | 按任务动态路由 `--tools` + 可选 `codemode`；六个手写 MCP Server（含零依赖 CDP 真实浏览器接管 `browser-server.mjs`） | `tool-router.ts`、`mcp/*-server.mjs` |
 | 多智能体 | 中心化 DAG 调度器（环路检测与去环、动态追加子任务、角色工具权限与主子模型分层、长产出落盘共享）；异步 `orchestrate` 派发即返回（`202`），支持「停」中断与真实工具进度反馈 | `orchestrator.ts` + `orchestrate-run.ts` + `api.ts` |
 | 治理 | 死循环状态指纹、HITL 审批、并发文件锁、凭据守卫、逐跳 SSRF 重定向防护、出站幂等 | `loop-guard.ts` / `turn.ts` / `file-lock.ts` / `fetch-server.mjs` |
 | 自我修改 | 改人格与 MCP 配置需人工批准，可回滚，代码永不可改，防路径穿越与内联执行 | `proposal.ts` |
 | 可观测 | span 树、工具审计、事件日志、`doctor`、`context_plan` | `trace.ts` / `tools-report.ts` |
 
-**当前规模**：63 个源文件（`src/`）· 5 个手写 MCP Server（`mcp/`）· 71 个测试文件 · 1,430+ 项离线单元测试。
+**当前规模**：63 个源文件（`src/`）· 6 个手写 MCP Server（`mcp/`）· 73 个测试文件 · 1,490+ 项离线单元测试。
 ## 常用命令
 
 | 命令 | 作用 |

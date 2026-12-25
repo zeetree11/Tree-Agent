@@ -828,6 +828,7 @@ async function cmdDream(args: string[]): Promise<number> {
   const dryRun = args.includes("--dry-run") || args.includes("preview");
   const showHistory = args.includes("--history") || args[0] === "history" || args[0] === "status";
   const cfg = loadConfig();
+  const store = new Store(DB_PATH);
   const memory = openMemory();
   const dreamStore = new DreamStore(DATA_DIR);
   const feedback = new FeedbackStore(DATA_DIR);
@@ -856,6 +857,7 @@ async function cmdDream(args: string[]): Promise<number> {
         dreamStore,
         cfg,
         feedbackDrafts: () => feedback.drafts(),
+        toolErrors: () => store.recentToolErrors(),
         shortStates: () => shortState.list("global", 50),
         onStatus: dim,
       },
@@ -868,6 +870,7 @@ async function cmdDream(args: string[]): Promise<number> {
     feedback.close();
     dreamStore.close();
     memory.close();
+    store.close();
   }
 }
 
@@ -1444,6 +1447,7 @@ async function cmdServe(args: string[]): Promise<number> {
               dreamStore,
               cfg,
               feedbackDrafts: () => feedback.drafts(),
+              toolErrors: () => store.recentToolErrors(),
               shortStates: () => shortState.list("global", 50),
               onStatus: dim,
             },
@@ -1645,6 +1649,7 @@ async function cmdServe(args: string[]): Promise<number> {
                       dreamStore,
                       cfg,
                       feedbackDrafts: () => feedback.drafts(),
+                      toolErrors: () => store.recentToolErrors(),
                       shortStates: () => shortState.list("global", 50),
                       onStatus: dim,
                     },

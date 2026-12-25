@@ -33,6 +33,11 @@ export const TOOL_REGISTRY: ToolMeta[] = [
   { name: "edit", tags: ["改", "修改", "替换", "修", "编辑", "补丁"] },
   { name: "mcp__fetch__fetch", tags: ["网页", "链接", "url", "抓取", "文章", "文档"], always: true },
   { name: "mcp__fetch__search", tags: ["搜索", "查一下", "搜一下", "最新", "新闻", "资料", "调研"], always: true },
+  { name: "mcp__browser__browser_tabs", tags: ["浏览器", "标签页", "chrome", "edge", "已打开", "已登录"] },
+  { name: "mcp__browser__browser_open", tags: ["浏览器", "打开网页", "动态页面", "渲染", "spa", "登录态", "chrome"] },
+  { name: "mcp__browser__browser_read", tags: ["浏览器", "标签页", "当前页面", "页面内容", "已登录", "渲染后"] },
+  { name: "mcp__browser__browser_act", tags: ["浏览器", "点击", "输入", "填写", "按钮", "表单", "滚动", "操作页面"], risk: "medium" },
+  { name: "mcp__browser__browser_screenshot", tags: ["网页截图", "浏览器截图", "页面截图", "截个网页", "screenshot"] },
   { name: "mcp__memory__memory_search", tags: ["上次", "之前", "记得", "记忆", "以前", "说过"], always: true },
   { name: "mcp__memory__memory_change", tags: ["记住", "忘掉", "撤销记忆", "改记忆", "新增记忆"], risk: "medium" },
   { name: "mcp__knowledge__knowledge_search", tags: ["知识库", "文档", "手册", "规范", "资料", "查文档"] },
@@ -53,6 +58,7 @@ export const TOOL_REGISTRY: ToolMeta[] = [
 const RISK_HINTS: Record<string, string[]> = {
   "mcp__spawn__propose_self_edit": ["改你", "改自己", "人格", "加个工具", "加工具", "mcp", "能力"],
   "mcp__memory__memory_change": ["记住", "忘掉", "撤销", "改记忆", "新增记忆", "删掉这条", "撤销记忆"],
+  "mcp__browser__browser_act": ["点击", "点一下", "输入", "填写", "按钮", "表单", "滚动", "操作页面", "操作浏览器"],
 };
 
 export type RouteResult = {

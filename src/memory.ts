@@ -6,7 +6,7 @@ import { scoreConfidence } from "./confidence.ts";
 import { slotOf } from "./preference.ts";
 import { blobToVector as toVector, cosine } from "../mcp/lib/embed.mjs";
 
-export type MemoryCategory = "preference" | "fact" | "event";
+export type MemoryCategory = "preference" | "fact" | "event" | "lesson";
 export type MemoryAction = "create" | "correct" | "invalidate" | "contest";
 export type MemoryStatus = "active" | "tentative" | "superseded" | "invalidated" | "contested";
 
@@ -64,7 +64,7 @@ export type ApplyResult = {
 
 export type InjectBlock = { text: string; ids: number[] };
 
-const CATEGORIES: MemoryCategory[] = ["preference", "fact", "event"];
+const CATEGORIES: MemoryCategory[] = ["preference", "fact", "event", "lesson"];
 const TARGETS: TargetType[] = ["current_speaker", "named_member", "current_group", "self"];
 const ACTIONS: MemoryAction[] = ["create", "correct", "invalidate", "contest"];
 
@@ -72,6 +72,7 @@ const CATEGORY_LABEL: Record<MemoryCategory, string> = {
   preference: "偏好",
   fact: "事实",
   event: "事件",
+  lesson: "教训",
 };
 
 const now = (): string => new Date().toISOString();
@@ -136,7 +137,7 @@ export function subjectOf(targetType: TargetType, targetName: string | null, own
  * so writing `null` is what makes a memory global.
  */
 export function scopeThreadFor(category: string, thread?: string | null): string | null {
-  if (category === "preference" || category === "fact") return null;
+  if (category === "preference" || category === "fact" || category === "lesson") return null;
   return thread ?? null;
 }
 
@@ -513,8 +514,10 @@ export class MemoryStore {
    * Rule: rows from this thread, plus hand-written global preferences (thread IS NULL).
    */
   contextBlock(budgetChars = 1_800, thread?: string | null): InjectBlock {
+    // Procedural lessons are retrieved on demand by `lessonBlock()` so casual turns do not pay
+    // prompt tokens for task-specific anti-patterns.
     const rows = this.active().filter(
-      (row) => !thread || row.thread === null || row.thread === thread,
+      (row) => row.category !== "lesson" && (!thread || row.thread === null || row.thread === thread),
     );
     const chosen: MemoryRow[] = [];
     let used = 0;
@@ -539,6 +542,183 @@ export class MemoryStore {
       `<!-- ${chosen.length}/${rows.length} 条，约 ${estimateTokens(body)} tokens -->`,
     ].join("\n");
     return { text, ids: chosen.map((row) => row.id) };
+  }
+
+  /** Active procedural lessons (anti-patterns & strategies). */
+  activeLessons(): MemoryRow[] {
+    return this.db
+      .prepare("SELECT * FROM memories WHERE status = 'active' AND category = 'lesson' ORDER BY importance DESC, updated_at DESC")
+      .all() as MemoryRow[];
+  }
+
+  /**
+   * Retrieve task-relevant procedural lessons on demand (never blindly injected on small talk).
+   *
+   * Scoring combines trigger/content lexical overlap (CJK bigrams + ASCII identifiers) with
+   * explicit tool-intent matches (`matchedTools` from `routeTools`, never `always` tools).
+   */
+  lessonBlock(
+    query: string,
+    budgetChars = 600,
+    options: { matchedTools?: string[]; limit?: number; minScore?: number } = {},
+  ): InjectBlock {
+    const lessons = this.activeLessons();
+    if (lessons.length === 0) return { text: "", ids: [] };
+
+    const qText = String(query ?? "").trim();
+    if (!qText && (!options.matchedTools || options.matchedTools.length === 0)) {
+      return { text: "", ids: [] };
+    }
+
+    const limit = Math.min(Math.max(options.limit ?? 3, 1), 10);
+    const minScore = options.minScore ?? 0.18;
+    const qBigrams = bigrams(qText);
+    const extractWords = (text: string): Set<string> => {
+      const words = new Set<string>();
+      for (const m of text.toLowerCase().matchAll(/[a-z][a-z0-9_.-]{1,30}/g)) {
+        const w = m[0];
+        if (w.length >= 2 && w !== "mcp" && w !== "the" && w !== "and" && w !== "for" && w !== "with") {
+          words.add(w);
+        }
+      }
+      return words;
+    };
+    const qWords = extractWords(qText);
+    const matchedToolNames = new Set(
+      (options.matchedTools ?? []).flatMap((name) => {
+        const lower = name.toLowerCase();
+        const short = lower.split("__").pop() ?? lower;
+        return [lower, short];
+      }),
+    );
+
+    const bigramOverlap = (a: Set<string>, b: Set<string>): number => {
+      if (a.size === 0 || b.size === 0) return 0;
+      let shared = 0;
+      for (const gram of a) if (b.has(gram)) shared++;
+      return shared / Math.min(a.size, b.size);
+    };
+
+    const scored: Array<{ row: MemoryRow; score: number }> = [];
+    for (const row of lessons) {
+      const triggerMatch = /\[场景\]\s*([^｜|\n]+)/.exec(row.content);
+      const triggerText = triggerMatch ? triggerMatch[1].trim() : row.content;
+      const keyHints = row.key.replace(/^lesson[._-]?/i, "").replace(/[_.-]+/g, " ");
+      const candidateTrigger = `${triggerText} ${keyHints}`;
+
+      const triggerScore = bigramOverlap(qBigrams, bigrams(candidateTrigger));
+      const fullScore = bigramOverlap(qBigrams, bigrams(row.content));
+
+      const lessonWords = extractWords(`${candidateTrigger} ${row.content}`);
+      let wordHits = 0;
+      for (const w of qWords) if (lessonWords.has(w)) wordHits++;
+      const wordScore = qWords.size > 0 && lessonWords.size > 0 ? wordHits / Math.min(qWords.size, lessonWords.size) : 0;
+
+      let toolBoost = 0;
+      if (matchedToolNames.size > 0) {
+        const evidenceLower = `${row.evidence_quote ?? ""} ${row.key} ${triggerText}`.toLowerCase();
+        for (const t of matchedToolNames) {
+          if (t.length >= 3 && evidenceLower.includes(t)) {
+            toolBoost = 0.28;
+            break;
+          }
+        }
+      }
+
+      const lexical = Math.max(triggerScore, fullScore * 0.75, wordScore * 0.9);
+      const rawScore = lexical + toolBoost;
+      if (rawScore < minScore) continue;
+      const finalScore = rawScore + (row.importance - 3) * 0.02;
+      scored.push({ row, score: finalScore });
+    }
+
+    if (scored.length === 0) return { text: "", ids: [] };
+    scored.sort((a, b) => b.score - a.score || b.row.importance - a.row.importance || b.row.id - a.row.id);
+
+    const chosen: MemoryRow[] = [];
+    let used = 0;
+    for (const entry of scored) {
+      if (chosen.length >= limit) break;
+      const line = `- [教训·${entry.row.importance}] ${entry.row.content}`;
+      if (used + line.length + 1 > budgetChars && chosen.length > 0) continue;
+      chosen.push(entry.row);
+      used += line.length + 1;
+    }
+    if (chosen.length === 0) return { text: "", ids: [] };
+
+    const body = chosen.map((row) => `- [教训·${row.importance}] ${row.content}`).join("\n");
+    return { text: body, ids: chosen.map((row) => row.id) };
+  }
+
+  /**
+   * 离线巩固（Dream）：写入或更新一条程序性策略/反模式记忆（category = 'lesson'）。
+   * 归属 agent 自身且全局生效（thread = NULL），同 key 自动覆盖旧行并保留 superseded 链。
+   */
+  recordLesson(input: {
+    key: string;
+    content: string;
+    importance?: number;
+    reason?: string;
+    note?: string;
+    evidenceQuote?: string | null;
+  }): { id: number | null; replacedId: number | null; rejected?: string } {
+    const key = input.key.trim().toLowerCase();
+    const content = input.content.trim();
+    if (!key) return { id: null, replacedId: null, rejected: "empty key" };
+    if (!content) return { id: null, replacedId: null, rejected: "empty content" };
+    if (detectSecret(content).sensitive) {
+      return { id: null, replacedId: null, rejected: "sensitive content blocked" };
+    }
+
+    const importance = Math.max(1, Math.min(5, Math.round(input.importance ?? 4)));
+    const ts = now();
+    const reason = input.reason?.trim() || "Dream 提炼经验教训";
+    const note = input.note?.trim() || reason;
+    const evidenceQuote = input.evidenceQuote ? input.evidenceQuote.trim().slice(0, 240) : null;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare("SELECT id, content, importance FROM memories WHERE key = ? AND status = 'active' LIMIT 1")
+        .get(key) as { id: number; content: string; importance: number } | undefined;
+
+      if (existing && existing.content === content && existing.importance === importance) {
+        this.db.exec("COMMIT");
+        return { id: existing.id, replacedId: null };
+      }
+
+      if (existing) {
+        this.db
+          .prepare("UPDATE memories SET status = 'superseded', note = ?, updated_at = ? WHERE id = ?")
+          .run(note, ts, existing.id);
+      }
+
+      const result = this.db
+        .prepare(
+          `INSERT INTO memories (
+            target_type, target_name, subject, category, key, content, importance,
+            evidence_event_id, evidence_quote, reason, action, status, superseded_by,
+            note, source_task_id, thread, created_at, updated_at, last_used_at, use_count
+          ) VALUES (
+            'self', NULL, 'agent', 'lesson', ?, ?, ?,
+            NULL, ?, ?, ?, 'active', NULL,
+            ?, NULL, NULL, ?, ?, NULL, 0
+          )`,
+        )
+        .run(key, content, importance, evidenceQuote, reason, existing ? "correct" : "create", note, ts, ts);
+      const newId = Number(result.lastInsertRowid);
+
+      if (existing) {
+        this.db.prepare("UPDATE memories SET superseded_by = ? WHERE id = ?").run(newId, existing.id);
+      }
+
+      this.db.exec("COMMIT");
+      this.dump();
+      return { id: newId, replacedId: existing?.id ?? null };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** Ids of the rows that were actually shown to the extractor for this conversation. */
@@ -862,7 +1042,7 @@ export class MemoryStore {
       "",
     ];
 
-    for (const category of ["preference", "fact", "event"] as MemoryCategory[]) {
+    for (const category of ["preference", "fact", "event", "lesson"] as MemoryCategory[]) {
       const group = active.filter((row) => row.category === category);
       if (group.length === 0) continue;
       sections.push(`## ${CATEGORY_LABEL[category]}（${category}）`, "");

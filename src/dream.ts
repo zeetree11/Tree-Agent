@@ -2,7 +2,9 @@ import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { PI_CLI, piArgs, piEnv } from "./config.ts";
 import type { RuntimeConfig } from "./config.ts";
+import type { ToolErrorSample } from "./db.ts";
 import type { FeedbackRow } from "./feedback.ts";
+import { similarity } from "./memory.ts";
 import type { MemoryRow, MemoryStore } from "./memory.ts";
 import { PiRpc } from "./rpc.ts";
 import { detectSecret } from "./secrets.ts";
@@ -65,7 +67,31 @@ export type DreamResolveOp = {
   reason: string;
 };
 
-export type DreamOp = DreamMergeOp | DreamRewriteOp | DreamRetireOp | DreamReweightOp | DreamResolveOp;
+export type DreamLessonOp = {
+  op: "lesson";
+  key: string;
+  trigger: string;
+  anti_pattern: string;
+  strategy: string;
+  importance?: number;
+  evidence_feedback_ids?: number[];
+  evidence_tool?: string;
+  reason: string;
+};
+
+export type DreamOp =
+  | DreamMergeOp
+  | DreamRewriteOp
+  | DreamRetireOp
+  | DreamReweightOp
+  | DreamResolveOp
+  | DreamLessonOp;
+
+/** Canonical single-line format for procedural lesson memories. */
+export function formatLessonContent(trigger: string, antiPattern: string, strategy: string): string {
+  const clean = (s: string) => s.replace(/\s+/g, " ").trim();
+  return `[场景] ${clean(trigger)}｜[反模式] ${clean(antiPattern)}｜[策略] ${clean(strategy)}`;
+}
 
 export type DreamPlan = {
   summary: string;
@@ -97,6 +123,7 @@ export type DreamRunRow = {
   retired: number;
   reweighted: number;
   resolved: number;
+  lessons: number;
   rejected: number;
   summary: string | null;
   planJson: string | null;
@@ -226,6 +253,7 @@ export class DreamStore {
         retired     INTEGER NOT NULL DEFAULT 0,
         reweighted  INTEGER NOT NULL DEFAULT 0,
         resolved    INTEGER NOT NULL DEFAULT 0,
+        lessons     INTEGER NOT NULL DEFAULT 0,
         rejected    INTEGER NOT NULL DEFAULT 0,
         summary     TEXT,
         plan_json   TEXT,
@@ -234,7 +262,13 @@ export class DreamStore {
         finished_at TEXT
       );
     `);
+    this.ensureColumn("dream_runs", "lessons", "INTEGER NOT NULL DEFAULT 0");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_dream_status ON dream_runs(status, started_at);");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name);
+    if (!columns.includes(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 
   /**
@@ -286,6 +320,7 @@ export class DreamStore {
       retired?: number;
       reweighted?: number;
       resolved?: number;
+      lessons?: number;
       rejected?: number;
       summary?: string | null;
       planJson?: string | null;
@@ -301,6 +336,7 @@ export class DreamStore {
                 retired = ?,
                 reweighted = ?,
                 resolved = ?,
+                lessons = ?,
                 rejected = ?,
                 summary = ?,
                 plan_json = ?,
@@ -315,6 +351,7 @@ export class DreamStore {
         update.retired ?? 0,
         update.reweighted ?? 0,
         update.resolved ?? 0,
+        update.lessons ?? 0,
         update.rejected ?? 0,
         update.summary ?? null,
         update.planJson ?? null,
@@ -355,6 +392,7 @@ function toDreamRunRow(row: Record<string, unknown>): DreamRunRow {
     retired: Number(row.retired ?? 0),
     reweighted: Number(row.reweighted ?? 0),
     resolved: Number(row.resolved ?? 0),
+    lessons: Number(row.lessons ?? 0),
     rejected: Number(row.rejected ?? 0),
     summary: row.summary == null ? null : String(row.summary),
     planJson: row.plan_json == null ? null : String(row.plan_json),
@@ -365,16 +403,17 @@ function toDreamRunRow(row: Record<string, unknown>): DreamRunRow {
 }
 
 const DREAM_SYSTEM_PROMPT = `你是个人 Agent 的离线记忆巩固引擎（Dream Consolidator）。
-现在系统处于空闲时段，请你以全局视角审视全部已有记忆，做「去重合并、时间归一化、过期清理、冷记忆降权、冲突裁决」。
+现在系统处于空闲时段，请你以全局视角审视全部已有记忆、近期纠错与工具失败记录，做「去重合并、时间归一化、过期清理、冷记忆降权、冲突裁决、反模式/策略教训提炼」。
 
 # 严格原则（宁缺毋滥）
 1. 只能操作下方列出的真实 ID，禁止编造 ID，也禁止编造原记忆里没有的新事实。
 2. 禁止跨主体合并：merge 里的 keep_id 和所有 drop_ids 必须属于同一个 subject（例如不能把 Rick 和 member:张三 的记忆合在一起）。
 3. 同一条记忆 ID 在本次方案里最多出现一次，避免前后矛盾。
 4. 严禁写入任何密码、API Key、Token 等凭据。
-5. 如果记忆库已经很干净，ops 请直接返回空数组 []，不要为了凑数强行改动。
+5. 如果记忆库已经很干净且无新教训可提炼，ops 请直接返回空数组 []，不要为了凑数强行改动。
+6. 提炼 lesson（反模式与策略）必须有真实依据：每条 lesson 必须引用下方列出的真实纠错编号 evidence_feedback_ids 或真实失败工具名 evidence_tool，禁止凭空编造教训；若已有类似 lesson 记忆，请用 rewrite 改写旧 ID，而不是新建重复 key。
 
-# 允许的 5 种操作（op）
+# 允许的 6 种操作（op）
 1. merge — 合并跨 key 的语义重复/碎片记忆（同 subject）：
    {"op":"merge","keep_id":12,"drop_ids":[19,25],"content":"合并后的精炼表述（≤60汉字）","importance":4,"reason":"三条都表达同一偏好"}
 2. rewrite — 修正相对时间或精简冗长表述（例：依据 created_at 把"下周五开会"写成"2026-12-04 开会"）：
@@ -385,6 +424,8 @@ const DREAM_SYSTEM_PROMPT = `你是个人 Agent 的离线记忆巩固引擎（Dr
    {"op":"reweight","target_id":15,"importance":2,"reason":"冷门细节降权"}
 5. resolve — 仅当「争议记忆」已有更明确或更新的证据可判定胜出项时裁决：
    {"op":"resolve","key":"user_editor","keep_id":42,"reason":"较新且更具体的记录"}
+6. lesson — 从「近期用户纠错」或「近期工具失败记录」中提炼可复用的反模式与应对策略（供后续相似任务按需注入）：
+   {"op":"lesson","key":"lesson_fetch_spa_fallback","trigger":"抓取 SPA 动态渲染或需登录页面","anti_pattern":"直接用 fetch 抓取空壳 HTML 并误判页面无内容","strategy":"优先切到 browser_open/browser_read 读取渲染后正文","importance":4,"evidence_tool":"mcp__fetch__fetch","evidence_feedback_ids":[3],"reason":"纠错#3 与 fetch 失败均因动态渲染"}
 
 # 输出格式
 只输出一个合法 JSON 对象，不要解释、不要 markdown 代码块：
@@ -398,6 +439,7 @@ export function buildDreamPrompt(input: {
   active: MemoryRow[];
   contested: MemoryRow[];
   feedbackDrafts?: FeedbackRow[];
+  toolErrors?: ToolErrorSample[];
   shortStates?: ShortStateRow[];
   today?: string;
   maxChars?: number;
@@ -438,12 +480,30 @@ export function buildDreamPrompt(input: {
     sections.push("", `# 争议记忆（${contestedLines.length} 条，仅在有把握时 resolve）`, contestedLines.join("\n"));
   }
 
-  const drafts = (input.feedbackDrafts ?? []).slice(0, 5);
+  const drafts = (input.feedbackDrafts ?? []).slice(0, 8);
   if (drafts.length > 0) {
     sections.push(
       "",
-      "# 近期用户纠错草稿（只读参考，可用于 insights，勿据此虚构记忆）",
-      ...drafts.map((row) => `- #${row.id} 纠错：「${row.correction.slice(0, 80)}」（原问：${row.userText.slice(0, 50)}）`),
+      "# 近期用户纠错草稿（可据此提炼 lesson 或 insights，禁止编造未出现的问题）",
+      ...drafts.map(
+        (row) =>
+          `- #${row.id} 纠错：「${row.correction.slice(0, 100)}」｜原问：「${row.userText.slice(0, 60)}」｜原错答：「${row.agentReply.replace(/\s+/g, " ").slice(0, 80)}」`,
+      ),
+    );
+  }
+
+  const toolErrors = (input.toolErrors ?? []).slice(0, 8);
+  if (toolErrors.length > 0) {
+    sections.push(
+      "",
+      "# 近期工具失败记录（可据此提炼 lesson，必须引用真实工具名）",
+      ...toolErrors.map((err) => {
+        const parts = [`工具=${err.tool}`, `失败次数=${err.count}`];
+        if (err.sampleTaskPrompt) parts.push(`任务=「${err.sampleTaskPrompt.slice(0, 60)}」`);
+        if (err.sampleArgs) parts.push(`参数=${err.sampleArgs.slice(0, 80)}`);
+        if (err.sampleError) parts.push(`报错=${err.sampleError.slice(0, 100)}`);
+        return `- ${parts.join("｜")}`;
+      }),
     );
   }
 
@@ -529,12 +589,19 @@ export function validateDreamOps(
     activeById: Map<number, MemoryRow>;
     contestedByKey: Map<string, MemoryRow[]>;
     maxOps: number;
+    feedbackIds?: Set<number>;
+    errorTools?: Set<string>;
+    existingLessons?: MemoryRow[];
+    maxLessons?: number;
   },
 ): { accepted: DreamOp[]; rejected: Array<{ op: unknown; why: string }> } {
   const accepted: DreamOp[] = [];
   const rejected: Array<{ op: unknown; why: string }> = [];
   const touchedIds = new Set<number>();
   const touchedKeys = new Set<string>();
+  const touchedLessonKeys = new Set<string>();
+  const maxLessons = Math.max(1, context.maxLessons ?? 5);
+  let lessonCount = 0;
 
   for (const raw of rawOps) {
     if (accepted.length >= context.maxOps) {
@@ -698,6 +765,97 @@ export function validateDreamOps(
       continue;
     }
 
+    if (opType === "lesson") {
+      if (lessonCount >= maxLessons) {
+        rejected.push({ op: raw, why: `单次 lesson 提炼已达上限（${maxLessons}）` });
+        continue;
+      }
+      const rawKey = typeof item.key === "string" ? item.key.trim().toLowerCase() : "";
+      const normalizedKey = rawKey.replace(/[^a-z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "");
+      const key = normalizedKey ? (normalizedKey.startsWith("lesson_") ? normalizedKey : `lesson_${normalizedKey}`) : "";
+      const trigger = typeof item.trigger === "string" ? item.trigger.trim() : "";
+      const antiPattern = typeof item.anti_pattern === "string" ? item.anti_pattern.trim() : "";
+      const strategy = typeof item.strategy === "string" ? item.strategy.trim() : "";
+
+      if (!key || key.length < 9 || key.length > 64) {
+        rejected.push({ op: raw, why: `lesson key 非法或过短/过长: "${rawKey}"` });
+        continue;
+      }
+      if (touchedLessonKeys.has(key)) {
+        rejected.push({ op: raw, why: `lesson key "${key}" 本轮重复` });
+        continue;
+      }
+      if (trigger.length < 2 || trigger.length > 60) {
+        rejected.push({ op: raw, why: "lesson trigger 为空或超过 60 字符" });
+        continue;
+      }
+      if (antiPattern.length < 4 || antiPattern.length > 120) {
+        rejected.push({ op: raw, why: "lesson anti_pattern 过短或超过 120 字符" });
+        continue;
+      }
+      if (strategy.length < 4 || strategy.length > 120) {
+        rejected.push({ op: raw, why: "lesson strategy 过短或超过 120 字符" });
+        continue;
+      }
+
+      const formatted = formatLessonContent(trigger, antiPattern, strategy);
+      if (detectSecret(formatted).sensitive) {
+        rejected.push({ op: raw, why: "lesson 内容疑似包含凭据，已拦截" });
+        continue;
+      }
+
+      // Grounding check: every lesson must cite at least one real feedback draft ID or observed failing tool.
+      const allowedFeedback = context.feedbackIds ?? new Set<number>();
+      const allowedTools = context.errorTools ?? new Set<string>();
+      const rawFeedbackIds = Array.isArray(item.evidence_feedback_ids)
+        ? [...new Set(item.evidence_feedback_ids.map((v) => Number(v)).filter((v) => Number.isInteger(v)))]
+        : [];
+      const validFeedbackIds = rawFeedbackIds.filter((id) => allowedFeedback.has(id));
+      const rawTool = typeof item.evidence_tool === "string" ? item.evidence_tool.trim() : "";
+      const validTool = rawTool && allowedTools.has(rawTool) ? rawTool : undefined;
+
+      if (validFeedbackIds.length === 0 && !validTool) {
+        rejected.push({
+          op: raw,
+          why: "lesson 缺少有效依据（必须引用本次提供的真实纠错 #id 或工具失败名）",
+        });
+        continue;
+      }
+
+      // Prevent near-duplicate lessons under a brand-new key; same key is allowed (versioned overwrite).
+      const existingLessons = context.existingLessons ?? [];
+      const dup = existingLessons.find(
+        (row) => row.key !== key && similarity(formatted, row.content) >= 0.8,
+      );
+      if (dup) {
+        rejected.push({
+          op: raw,
+          why: `lesson 与已有教训 #${dup.id} (${dup.key}) 高度重复，请改用 rewrite 或同 key 更新`,
+        });
+        continue;
+      }
+
+      const importance =
+        typeof item.importance === "number" && Number.isFinite(item.importance)
+          ? Math.max(1, Math.min(5, Math.round(item.importance)))
+          : 4;
+
+      touchedLessonKeys.add(key);
+      lessonCount += 1;
+      accepted.push({
+        op: "lesson",
+        key,
+        trigger,
+        anti_pattern: antiPattern,
+        strategy,
+        importance,
+        ...(validFeedbackIds.length > 0 ? { evidence_feedback_ids: validFeedbackIds } : {}),
+        ...(validTool ? { evidence_tool: validTool } : {}),
+        reason,
+      });
+      continue;
+    }
+
     rejected.push({ op: raw, why: `未知操作类型: ${opType || "(空)"}` });
   }
 
@@ -743,6 +901,7 @@ export async function runDream(
     dreamStore: DreamStore;
     cfg: RuntimeConfig;
     feedbackDrafts?: () => FeedbackRow[];
+    toolErrors?: () => ToolErrorSample[];
     shortStates?: () => ShortStateRow[];
     /** Injectable model completion hook for deterministic unit tests. */
     complete?: (prompt: string) => Promise<string>;
@@ -760,8 +919,10 @@ export async function runDream(
   const active = deps.memory.active();
   const contested = deps.memory.contested();
   const memoriesIn = active.length + contested.length;
+  const feedbackDrafts = deps.feedbackDrafts ? deps.feedbackDrafts() : [];
+  const toolErrors = deps.toolErrors ? deps.toolErrors() : [];
 
-  if (memoriesIn === 0) {
+  if (memoriesIn === 0 && feedbackDrafts.length === 0 && toolErrors.length === 0) {
     return {
       runId: null,
       trigger: options.trigger,
@@ -799,21 +960,24 @@ export async function runDream(
     list.push(row);
     contestedByKey.set(row.key, list);
   }
+  const existingLessons = active.filter((row) => row.category === "lesson");
+  const feedbackIds = new Set(feedbackDrafts.map((row) => row.id));
+  const errorTools = new Set(toolErrors.map((err) => err.tool));
 
   try {
-    const feedbackDrafts = deps.feedbackDrafts ? deps.feedbackDrafts() : [];
     const shortStates = deps.shortStates ? deps.shortStates() : [];
     const prompt = buildDreamPrompt({
       active,
       contested,
       feedbackDrafts,
+      toolErrors,
       shortStates,
       today: options.today,
       maxOps: config.maxOpsPerRun,
     });
 
     deps.onStatus?.(
-      `[dream #${runId}] 盘点 ${active.length} 条活跃 + ${contested.length} 条争议记忆${dryRun ? "（预览模式）" : ""}…`,
+      `[dream #${runId}] 盘点 ${active.length} 条活跃 + ${contested.length} 条争议记忆（纠错 ${feedbackDrafts.length} / 工具失败 ${toolErrors.length}）${dryRun ? "（预览模式）" : ""}…`,
     );
 
     const raw = deps.complete ? await deps.complete(prompt) : await runModelComplete(deps.cfg, prompt);
@@ -839,6 +1003,9 @@ export async function runDream(
       activeById,
       contestedByKey,
       maxOps: config.maxOpsPerRun,
+      feedbackIds,
+      errorTools,
+      existingLessons,
     });
 
     const applied: DreamAppliedOp[] = [];
@@ -847,6 +1014,7 @@ export async function runDream(
     let retired = 0;
     let reweighted = 0;
     let resolved = 0;
+    let lessons = 0;
 
     for (const op of accepted) {
       const tag = `[dream #${runId}] ${op.reason}`;
@@ -894,6 +1062,33 @@ export async function runDream(
           applied: ok,
           detail: `裁决争议 ${op.key}：保留 #${op.keep_id}（${op.reason}）`,
         });
+      } else if (op.op === "lesson") {
+        const content = formatLessonContent(op.trigger, op.anti_pattern, op.strategy);
+        const evidenceParts: string[] = [];
+        if (op.evidence_feedback_ids?.length) {
+          evidenceParts.push(`feedback:${op.evidence_feedback_ids.map((id) => `#${id}`).join(",")}`);
+        }
+        if (op.evidence_tool) {
+          evidenceParts.push(`tool:${op.evidence_tool}`);
+        }
+        const written = dryRun
+          ? { id: 0, replacedId: null }
+          : deps.memory.recordLesson({
+              key: op.key,
+              content,
+              importance: op.importance,
+              reason: op.reason,
+              note: tag,
+              evidenceQuote: evidenceParts.join("; "),
+            });
+        const ok = written.id !== null;
+        if (ok) lessons++;
+        const actionVerb = written.replacedId ? "更新教训" : "沉淀教训";
+        applied.push({
+          op,
+          applied: ok,
+          detail: `${actionVerb} ${op.key}：「${op.trigger}」→ ${op.strategy}（依据 ${evidenceParts.join(" / ")}）`,
+        });
       }
     }
 
@@ -901,7 +1096,7 @@ export async function runDream(
       plan.summary ||
       (applied.length === 0
         ? "记忆库状态良好，无需改动。"
-        : `${dryRun ? "计划" : "完成"}整理：合并 ${merged}、改写 ${rewritten}、作废 ${retired}、调权 ${reweighted}、裁决 ${resolved}`);
+        : `${dryRun ? "计划" : "完成"}整理：合并 ${merged}、改写 ${rewritten}、作废 ${retired}、调权 ${reweighted}、裁决 ${resolved}、教训 ${lessons}`);
 
     deps.dreamStore.finish(runId, {
       status: "ok",
@@ -910,6 +1105,7 @@ export async function runDream(
       retired,
       reweighted,
       resolved,
+      lessons,
       rejected: rejected.length,
       summary,
       planJson: JSON.stringify({ summary, ops: accepted, insights: plan.insights }),
@@ -996,7 +1192,7 @@ export function formatDreamHistory(
   for (const run of runs) {
     const ts = run.startedAt.slice(0, 16).replace("T", " ");
     const mode = run.dryRun ? "预览" : "落库";
-    const counts = `合并${run.merged}/改写${run.rewritten}/作废${run.retired}/调权${run.reweighted}/裁决${run.resolved}`;
+    const counts = `合并${run.merged}/改写${run.rewritten}/作废${run.retired}/调权${run.reweighted}/裁决${run.resolved}/教训${run.lessons}`;
     lines.push(`#${run.id} [${ts}] ${run.trigger}/${mode} ${run.status} (${counts}) ${run.summary ?? run.error ?? ""}`.trim());
   }
   return lines.join("\n");

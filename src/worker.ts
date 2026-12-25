@@ -262,6 +262,12 @@ async function runAttempt(
       ? baseTools.filter((name) => name !== "mcp__spawn__orchestrate")
       : baseTools;
 
+  // Procedural lessons are retrieved on demand (never injected on unrelated small talk).
+  const lessonBlock =
+    !hooks.rawMode && memory && cfg.memoryEnabled
+      ? memory.lessonBlock(task.prompt, 600, { matchedTools: routed?.matched ?? hooks.tools })
+      : { text: "", ids: [] };
+
   // pi 自带 codemode：让模型写一段脚本批量调工具，只把结果带回对话。
   // 默认关闭；PI_RT_CODEMODE=1 时叠加到候选集上（沙箱里能调的仍然是这批工具）。
   const withCodemode = (tools?: string[]) => {
@@ -473,7 +479,7 @@ async function runAttempt(
     }
 
     const finalText = text.trim();
-    memory?.markUsed(injected.ids);
+    memory?.markUsed([...injected.ids, ...lessonBlock.ids]);
     store.finishTask(task.id, finalText);
     if (!hooks.rawMode) {
       store.addConversationEvent(task.thread, "agent", "assistant", finalText, task.id);
@@ -596,6 +602,17 @@ async function runAttempt(
         ].join("\n"),
       });
       if (injected.text) segments.push({ kind: "memory", stability: "stable", body: injected.text, meta: { ids: injected.ids } });
+      if (lessonBlock.text) {
+        store.appendEvent(task.id, "lessons_injected", { ids: lessonBlock.ids, chars: lessonBlock.text.length });
+        hooks.onStatus?.(`lessons: 匹配 ${lessonBlock.ids.length} 条经验教训`);
+        segments.push({
+          kind: "retrieved",
+          stability: "volatile",
+          title: "## 相关经验与避坑（来自过往教训，按当前任务匹配）",
+          body: lessonBlock.text,
+          meta: { lessonIds: lessonBlock.ids },
+        });
+      }
       // After memory, before volatile state: this block supersedes whatever memory said.
       if (precedenceText) segments.push({ kind: "precedence", stability: "stable", body: precedenceText });
       if (shortStateBlock.text) {
